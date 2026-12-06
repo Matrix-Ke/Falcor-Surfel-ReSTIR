@@ -20,7 +20,7 @@
 
 每次缓存更新后，计算 Pass 把面元 ID 写入其影响范围相交的世界空间格。查询按位置直接读取命中格的 ID 列表并计算原有权重。格宽由场景尺度确定，也可通过 `cellSize` 指定。很细的自定义格超过直接索引容量时，使用稀疏哈希查询。
 
-`filterIndirect` 默认开启，可在 Mogwai 中用 **Filter indirect lighting** 切换。滤波只处理最终间接光，按表面实例、法线和离面厚度限制混合，再用中心像素的反照率恢复材质细节。它的输入是原始空间复用结果，历史 reservoir 和面元缓存各自使用滤波前的输入。
+`filterIndirect` 默认开启，可在 Mogwai 中用 **Filter indirect lighting** 切换。滤波只处理最终间接光，按表面实例、法线和离面厚度限制混合，再用中心像素的反照率恢复材质细节。它的输入是原始空间复用结果，历史 reservoir 和面元缓存各自使用滤波前的输入。 [反弹分工与滤波说明](docs/restir-gi-surfel-notes.md#综合分支的反弹分工与滤波)
 
 ## 在 Windows 上运行
 
