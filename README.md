@@ -20,6 +20,8 @@
 
 本实现使用 Falcor 的内联光线查询、100,000 个面元槽和每面元 4×4 个半球方向区间。格宽默认按场景尺度计算，可用 `cellSize` 覆盖。`surfelRayBudget` 默认每帧最多发射 16,384 条面元更新射线。组合入口和学习版渲染图与基线相同。 [WickedEngine Surfel GI](https://github.com/turanszkij/WickedEngine/tree/master/WickedEngine/shaders)
 
+[实验截图与性能数据](docs/benchmarks/README.md)
+
 ## 在 Windows 上运行
 
 从仓库根目录运行以下命令，使用 Visual Studio 2022 和 Vulkan。通过 `git clone --recurse-submodules` 获取仓库可以同时拉取 Falcor 的 Git 子模块。

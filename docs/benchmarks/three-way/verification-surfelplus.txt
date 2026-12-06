@@ -1,0 +1,9 @@
+SurfelReSTIRGI_Cornell.pyscene
+active={'Candidate rays': 36863, 'Reconnection rays': 140114, 'Surfel update rays': 42027, 'Cache queries': 74884, 'Cache hits': 21036, 'Direct shadow rays': 85537, 'Occluded reconnections': 448, 'Rejected reprojections': 0, 'Internal buffer bytes': 170809744}
+frozen={'Candidate rays': 36863, 'Reconnection rays': 140145, 'Surfel update rays': 0, 'Cache queries': 64906, 'Cache hits': 19036, 'Direct shadow rays': 54186, 'Occluded reconnections': 424, 'Rejected reprojections': 0, 'Internal buffer bytes': 170809744}
+resumed={'Candidate rays': 36863, 'Reconnection rays': 140174, 'Surfel update rays': 41623, 'Cache queries': 74482, 'Cache hits': 21320, 'Direct shadow rays': 84907, 'Occluded reconnections': 458, 'Rejected reprojections': 0, 'Internal buffer bytes': 170809744}
+
+SurfelReSTIRGI_Sponza.pyscene
+active={'Candidate rays': 36368, 'Reconnection rays': 120398, 'Surfel update rays': 46569, 'Cache queries': 85205, 'Cache hits': 57061, 'Direct shadow rays': 64734, 'Occluded reconnections': 3808, 'Rejected reprojections': 0, 'Internal buffer bytes': 170809744}
+frozen={'Candidate rays': 36381, 'Reconnection rays': 120421, 'Surfel update rays': 0, 'Cache queries': 71012, 'Cache hits': 51457, 'Direct shadow rays': 40712, 'Occluded reconnections': 3765, 'Rejected reprojections': 0, 'Internal buffer bytes': 170809744}
+resumed={'Candidate rays': 36399, 'Reconnection rays': 120412, 'Surfel update rays': 46347, 'Cache queries': 85159, 'Cache hits': 57177, 'Direct shadow rays': 64532, 'Occluded reconnections': 3796, 'Rejected reprojections': 0, 'Internal buffer bytes': 170809744}
