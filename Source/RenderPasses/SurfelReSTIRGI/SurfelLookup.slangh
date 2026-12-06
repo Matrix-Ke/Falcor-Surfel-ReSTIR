@@ -22,6 +22,8 @@ void accumulateSurfel(
     float confidence = saturate(float(cached.samples) / 16.f);
     float kernel = 1.f - distanceSquared;
     float weight = kernel * kernel * confidence;
+    if (gUseSurfelVisibility != 0 && weight > 0.f)
+        weight *= surfelVisibility(slot, surfel, surface, distanceSquared);
     irradiance += weight * cached.value;
     weightSum += weight;
 

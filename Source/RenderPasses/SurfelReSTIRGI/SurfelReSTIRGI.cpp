@@ -15,6 +15,7 @@ namespace
 {
 constexpr uint32_t kBucketCount = 8192;
 constexpr uint32_t kCapacity = kBucketCount * 4;
+constexpr uint32_t kDepthBinsPerSurfel = 4 * 4;
 constexpr uint32_t kGridCellCapacity = 64 * 64 * 64;
 constexpr uint32_t kMaxCellReferences = 27 * 4;
 constexpr uint32_t kRequestCapacity = 8192;
@@ -48,6 +49,7 @@ public:
     SurfelReSTIRGI(ref<Device> pDevice, const Properties& props) : RenderPass(pDevice)
     {
         mUseCache = props.get("useCache", true);
+        mUseSurfelVisibility = props.get("useSurfelVisibility", true);
         mFreezeCache = props.get("freezeCache", false);
         mUseTemporal = props.get("useTemporal", true);
         mUseSpatial = props.get("useSpatial", true);
@@ -68,6 +70,7 @@ public:
     {
         Properties props;
         props["useCache"] = mUseCache;
+        props["useSurfelVisibility"] = mUseSurfelVisibility;
         props["freezeCache"] = mFreezeCache;
         props["useTemporal"] = mUseTemporal;
         props["useSpatial"] = mUseSpatial;
@@ -103,6 +106,11 @@ public:
     void renderUI(Gui::Widgets& widget) override
     {
         if (widget.checkbox("Surfel cache", mUseCache))
+        {
+            mResetCache = true;
+            mOptionsChanged = true;
+        }
+        if (widget.checkbox("Surfel visibility (Chebyshev)", mUseSurfelVisibility))
         {
             mResetCache = true;
             mOptionsChanged = true;
@@ -251,6 +259,7 @@ public:
             frame["gUpdateBudget"] = mSurfelRayBudget;
             frame["gUpdateStart"] = mUpdateStart;
             frame["gUseCache"] = uint32_t(mUseCache);
+            frame["gUseSurfelVisibility"] = uint32_t(mUseSurfelVisibility);
             frame["gUpdateCache"] = uint32_t(updateCache);
             frame["gAllowSurfelEviction"] = uint32_t(allowSurfelEviction);
             frame["gUseTemporal"] = uint32_t(mUseTemporal);
@@ -286,8 +295,11 @@ public:
             root["gViewW"] = renderData.getTexture("viewW");
         };
 
-        const auto bindGrid = [&](const ShaderVar& root)
+        const auto bindCache = [&](const ShaderVar& root, uint32_t index)
         {
+            root["gSurfels"] = mpSurfels;
+            root["gCache"] = mCache[index];
+            root["gDepthMoments"] = mDepthMoments[index];
             root["gGridCountsIn"] = mpGridCounts;
             root["gGridReferences"] = mpGridReferences;
         };
@@ -300,6 +312,7 @@ public:
             {
                 root["gSurfelOut"] = mpSurfels;
                 root["gCacheOut"] = mCache[mPreviousCache];
+                root["gDepthMomentsOut"] = mDepthMoments[mPreviousCache];
             });
             pContext->clearUAV(mpRequestCount->getUAV().get(), uint4(0));
             pContext->clearUAV(mpGridCounts->getUAV().get(), uint4(0));
@@ -318,15 +331,16 @@ public:
                 root["gRequestCount"] = mpRequestCount;
                 root["gRequests"] = mpRequests;
             });
+            if (mUseSurfelVisibility)
+                pContext->copyResource(mDepthMoments[nextCache].get(), mDepthMoments[mPreviousCache].get());
             dispatch(mpUpdate, "Trace surfel irradiance", uint3(kCapacity, 1, 1), [&](const ShaderVar& root)
             {
                 bindScene(root);
                 mpSampleGenerator->bindShaderData(root);
                 root["gStats"] = mpStats;
-                root["gSurfels"] = mpSurfels;
-                root["gCache"] = mCache[mPreviousCache];
-                bindGrid(root);
+                bindCache(root, mPreviousCache);
                 root["gCacheOut"] = mCache[nextCache];
+                root["gDepthMomentsOut"] = mDepthMoments[nextCache];
             });
             // Allocate only after irradiance update has finished reading the old slot identities.
             dispatch(mpAllocate, "Allocate surfels", uint3(kBucketCount, 1, 1), [&](const ShaderVar& root)
@@ -337,6 +351,7 @@ public:
                 root["gRequests"] = mpRequests;
                 root["gSurfelOut"] = mpSurfels;
                 root["gCacheOut"] = mCache[nextCache];
+                root["gDepthMomentsOut"] = mDepthMoments[nextCache];
             });
             pContext->clearUAV(mpRequestCount->getUAV().get(), uint4(0));
 
@@ -358,9 +373,7 @@ public:
             bindSurfaceInputs(root);
             mpSampleGenerator->bindShaderData(root);
             root["gStats"] = mpStats;
-            root["gSurfels"] = mpSurfels;
-            root["gCache"] = mCache[publishedCache];
-            bindGrid(root);
+            bindCache(root, publishedCache);
             root["gRequestCount"] = mpRequestCount;
             root["gRequestOut"] = mpRequests;
             root["gPrimaryOut"] = mPrimary[next];
@@ -377,9 +390,7 @@ public:
             bindScene(root);
             mpSampleGenerator->bindShaderData(root);
             root["gStats"] = mpStats;
-            root["gSurfels"] = mpSurfels;
-            root["gCache"] = mCache[publishedCache];
-            bindGrid(root);
+            bindCache(root, publishedCache);
             root["gMotion"] = renderData.getTexture("mvec");
             root["gPrimary"] = mPrimary[next];
             root["gPreviousPrimary"] = mPrimary[mPrevious];
@@ -406,9 +417,7 @@ public:
             }
             root["gSurfelOnly"] = surfelOnly;
             root["gSurfelDiscs"] = surfelDiscs;
-            root["gSurfels"] = mpSurfels;
-            root["gCache"] = mCache[publishedCache];
-            bindGrid(root);
+            bindCache(root, publishedCache);
         });
 
         if (filterIndirect)
@@ -488,6 +497,8 @@ private:
         mpSurfels = mpDevice->createStructuredBuffer(mpReset->getRootVar()["gSurfelOut"], kCapacity);
         for (auto& cache : mCache)
             cache = mpDevice->createStructuredBuffer(mpReset->getRootVar()["gCacheOut"], kCapacity);
+        for (auto& moments : mDepthMoments)
+            moments = mpDevice->createTypedBuffer<uint32_t>(kCapacity * kDepthBinsPerSurfel);
         mpRequests = mpDevice->createStructuredBuffer(mpCandidates->getRootVar()["gRequestOut"], kRequestCapacity);
         mpRequestCount = mpDevice->createTypedBuffer<uint32_t>(1);
         mpProposals = mpDevice->createTypedBuffer<uint32_t>(kBucketCount);
@@ -507,7 +518,8 @@ private:
         mBufferBytes = mpInitial->getSize() + mpSurfels->getSize() + mpRequests->getSize() +
             mpRequestCount->getSize() + mpProposals->getSize() + mpStats->getSize();
         for (size_t i = 0; i < 2; ++i)
-            mBufferBytes += mTemporal[i]->getSize() + mPrimary[i]->getSize() + mCache[i]->getSize();
+            mBufferBytes += mTemporal[i]->getSize() + mPrimary[i]->getSize() + mCache[i]->getSize() +
+                mDepthMoments[i]->getSize();
         mFrameDim = dim;
         mpDirectScratch = nullptr;
         mpRawIndirect = nullptr;
@@ -521,7 +533,7 @@ private:
     ref<ComputePass> mpBuildGrid, mpFilter;
     ref<Buffer> mpGridCounts, mpGridReferences;
     ref<Buffer> mpSurfels, mpRequests, mpRequestCount, mpProposals, mpStats, mpInitial;
-    std::array<ref<Buffer>, 2> mCache, mTemporal, mPrimary;
+    std::array<ref<Buffer>, 2> mCache, mDepthMoments, mTemporal, mPrimary;
     std::array<uint32_t, kStats.size()> mStats{};
     size_t mBufferBytes = 0;
     uint2 mFrameDim = {};
@@ -532,6 +544,7 @@ private:
     uint32_t mSurfelRayBudget = 0;
     float mCellSize = 0.f;
     bool mUseCache = true;
+    bool mUseSurfelVisibility = true;
     bool mFreezeCache = false;
     bool mUseTemporal = true;
     bool mUseSpatial = true;

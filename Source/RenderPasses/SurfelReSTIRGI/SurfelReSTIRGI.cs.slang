@@ -40,6 +40,7 @@ cbuffer PerFrame
     uint gUpdateBudget;
     uint gUpdateStart;
     uint gUseCache;
+    uint gUseSurfelVisibility;
     uint gUpdateCache;
     uint gAllowSurfelEviction;
     uint gUseTemporal;
@@ -86,6 +87,8 @@ StructuredBuffer<Surfel> gSurfels;
 RWStructuredBuffer<Surfel> gSurfelOut;
 StructuredBuffer<Irradiance> gCache;
 RWStructuredBuffer<Irradiance> gCacheOut;
+Buffer<uint> gDepthMoments;
+RWBuffer<uint> gDepthMomentsOut;
 RWBuffer<uint> gProposals;
 RWBuffer<uint> gRequestCount;
 StructuredBuffer<Surface> gRequests;
@@ -157,12 +160,19 @@ Surface loadPrimary(uint2 pixel)
     return loadSurface(HitInfo(gVBuffer[pixel]), gViewW[pixel].xyz);
 }
 
-Surface traceSurface(Ray ray)
+Surface traceSurface(Ray ray, out float hitT)
 {
     SceneRayQuery<0> query;
-    float hitT;
     HitInfo hit = query.traceRay(ray, hitT);
+    if (!hit.isValid())
+        hitT = FLT_MAX;
     return loadSurface(hit, -ray.dir);
+}
+
+Surface traceSurface(Ray ray)
+{
+    float hitT;
+    return traceSurface(ray, hitT);
 }
 
 float3 directLighting(Surface surface, inout SampleGenerator rng)
@@ -216,6 +226,7 @@ float surfelDistanceSquared(Surfel surfel, Surface surface)
     return dot(normalizedOffset, normalizedOffset);
 }
 
+#include "SurfelVisibility.slangh"
 #include "SurfelLookup.slangh"
 
 bool lookupCache(Surface surface, out float3 irradiance)
@@ -254,6 +265,8 @@ void resetCache(uint slot : SV_DispatchThreadID)
     {
         gSurfelOut[slot] = {};
         gCacheOut[slot] = {};
+        if (gUseSurfelVisibility != 0)
+            clearSurfelDepthMoments(slot);
     }
 }
 
@@ -293,7 +306,10 @@ void updateIrradiance(uint slot : SV_DispatchThreadID)
         if (dot(surfel.geometricNormal, direction) > 0.f)
         {
             count(Stat::CacheRay);
-            Surface hit = traceSurface(Ray(computeRayOrigin(surfel.position, surfel.geometricNormal), direction));
+            float hitT;
+            Surface hit = traceSurface(Ray(computeRayOrigin(surfel.position, surfel.geometricNormal), direction), hitT);
+            if (gUseSurfelVisibility != 0)
+                updateSurfelDepthMoments(slot, surfel.geometricNormal, direction, hitT);
             if (hit.valid != 0)
             {
                 GISample bounce = {};
@@ -350,6 +366,8 @@ void allocateSurfels(uint bucket : SV_DispatchThreadID)
         Surfel surfel = {surface.position, 1, surface.normal, gFrame, surface.geometricNormal};
         gSurfelOut[slot] = surfel;
         gCacheOut[slot] = {};
+        if (gUseSurfelVisibility != 0)
+            clearSurfelDepthMoments(slot);
     }
 }
 

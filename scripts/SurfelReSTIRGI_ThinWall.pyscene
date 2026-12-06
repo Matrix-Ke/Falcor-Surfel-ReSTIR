@@ -1,0 +1,27 @@
+# Two coplanar floors with an opaque thin partition. Only the left bay is lit.
+quad = TriangleMesh.createQuad()
+cube = TriangleMesh.createCube()
+
+def surface(name, mesh, color, scale, position, rotation=float3(0)):
+    material = PBRTDiffuseMaterial(name)
+    material.baseColor = float4(color[0], color[1], color[2], 1)
+    transform = Transform(scaling=float3(*scale), translation=float3(*position), rotationEulerDeg=rotation)
+    sceneBuilder.addMeshInstance(sceneBuilder.addNode(name, transform), sceneBuilder.addTriangleMesh(mesh, material))
+
+surface("Lit floor", quad, (0.75, 0.75, 0.75), (1.0, 1, 2.6), (-0.5, 0, 0))
+surface("Receiver floor", quad, (0.46, 0.73, 0.75), (1.0, 1, 2.6), (0.5, 0, 0))
+surface("Thin partition", cube, (0.045, 0.045, 0.045), (0.018, 1.24, 3.1), (0, 0.62, 0))
+surface("Bounce wall", quad, (0.9, 0.79, 0.66), (2.52, 1, 0.85), (-0.55, 0.425, 0), float3(0, 0, -90))
+surface("Bounce ceiling", quad, (0.82, 0.82, 0.82), (0.52, 1, 2.58), (-0.29, 0.85, 0), float3(180, 0, 0))
+
+light = PointLight("Left bay light")
+light.position = float3(-0.24, 0.29, -0.05)
+light.intensity = float3(5.5, 5.5, 5.5)
+sceneBuilder.addLight(light)
+
+camera = Camera("Partition overview")
+camera.position = float3(0.0, 1.32, 2.8)
+camera.target = float3(0.0, 0.22, -0.28)
+camera.up = float3(0, 1, 0)
+camera.focalLength = 32
+sceneBuilder.addCamera(camera)

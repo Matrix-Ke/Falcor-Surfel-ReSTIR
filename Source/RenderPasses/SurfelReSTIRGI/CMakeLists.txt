@@ -5,6 +5,7 @@ target_sources(SurfelReSTIRGI PRIVATE
     SurfelReSTIRGI.cs.slang
     Reservoir.slang
     SurfelLookup.slangh
+    SurfelVisibility.slangh
     IndirectFilter.slangh
 )
 

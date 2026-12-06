@@ -1,0 +1,54 @@
+static const uint kDepthBinSide = 4;
+static const uint kDepthBinsPerSurfel = kDepthBinSide * kDepthBinSide;
+
+uint surfelDepthBin(uint slot, float3 normal, float3 direction)
+{
+    float3 tangent, bitangent;
+    branchlessONB(normal, tangent, bitangent);
+    float3 local = float3(dot(tangent, direction), dot(bitangent, direction), max(0.f, dot(normal, direction)));
+    float2 oct = float2(local.x + local.y, local.x - local.y) / max(1e-6f, dot(abs(local), float3(1.f)));
+    uint2 bin = min(uint2(saturate(0.5f * oct + 0.5f) * kDepthBinSide), kDepthBinSide - 1);
+    return slot * kDepthBinsPerSurfel + bin.y * kDepthBinSide + bin.x;
+}
+
+float2 unpackDepthMoments(uint packed)
+{
+    return float2(f16tof32(packed & 0xffffu), f16tof32(packed >> 16u));
+}
+
+void clearSurfelDepthMoments(uint slot)
+{
+    for (uint i = 0; i < kDepthBinsPerSurfel; ++i)
+        gDepthMomentsOut[slot * kDepthBinsPerSurfel + i] = 0u;
+}
+
+void updateSurfelDepthMoments(uint slot, float3 normal, float3 direction, float hitDistance)
+{
+    uint bin = surfelDepthBin(slot, normal, direction);
+    float depth = clamp(hitDistance / gCellSize, 1e-3f, 1.f);
+    float2 sample = float2(depth, depth * depth);
+    uint previous = gDepthMoments[bin];
+    float2 moments = previous == 0u ? sample : lerp(unpackDepthMoments(previous), sample, 0.1f);
+    gDepthMomentsOut[bin] = f32tof16(moments.x) | (f32tof16(moments.y) << 16u);
+}
+
+float surfelVisibility(uint slot, Surfel surfel, Surface surface, float distanceSquared)
+{
+    if (distanceSquared <= 1e-8f)
+        return 1.f;
+
+    float distance = sqrt(distanceSquared);
+    float3 direction = (surface.position - surfel.position) / (distance * gCellSize);
+    uint packed = gDepthMoments[surfelDepthBin(slot, surfel.geometricNormal, direction)];
+    if (packed == 0u)
+        return 1.f; // This direction has yet to be sampled.
+
+    float2 moments = unpackDepthMoments(packed);
+    float delta = distance - moments.x - 0.02f;
+    if (delta <= 0.f)
+        return 1.f;
+
+    float variance = max(1e-4f, moments.y - moments.x * moments.x);
+    float probability = variance / (variance + delta * delta);
+    return probability * probability * probability;
+}
