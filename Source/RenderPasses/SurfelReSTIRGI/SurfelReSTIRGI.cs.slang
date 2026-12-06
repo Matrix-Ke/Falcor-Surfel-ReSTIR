@@ -9,39 +9,17 @@ import Utils.Math.MathHelpers;
 import Utils.Sampling.SampleGenerator;
 import Reservoir;
 
-static const uint kSlotsPerBucket = 4;
-static const uint kTileSize = 8;
-static const uint kEmpty = 0xffffffffu;
-static const uint kEvictionAge = 120;
-static const uint kMaxIrradianceSamples = 128;
-
-struct Surfel
-{
-    float3 position;
-    uint occupied;
-    float3 normal;
-    uint lastRequested;
-    float3 geometricNormal;
-};
-
-struct Irradiance
-{
-    float3 value;
-    uint samples;
-};
+#include "SurfelCacheTypes.slangh"
 
 cbuffer PerFrame
 {
     uint2 gFrameDim;
     uint2 gTileDim;
     uint gFrame;
-    uint gBucketCount;
-    uint gRequestCapacity;
     uint gUpdateBudget;
     uint gUpdateStart;
     uint gUseCache;
-    uint gUpdateCache;
-    uint gAllowSurfelEviction;
+    uint gUseEnvLight;
     uint gUseTemporal;
     uint gUseSpatial;
     uint gHistoryValid;
@@ -60,6 +38,9 @@ cbuffer PerFrame
     uint gUseAnalyticLights;
     float gCellSize;
     float3 gGridOrigin;
+    float3 gCameraPosition;
+    float3 gCameraForward;
+    float gPixelSpread;
 };
 
 Texture2D<PackedHitInfo> gVBuffer;
@@ -83,10 +64,7 @@ StructuredBuffer<Surfel> gSurfels;
 RWStructuredBuffer<Surfel> gSurfelOut;
 StructuredBuffer<Irradiance> gCache;
 RWStructuredBuffer<Irradiance> gCacheOut;
-RWBuffer<uint> gProposals;
-RWBuffer<uint> gRequestCount;
-StructuredBuffer<Surface> gRequests;
-RWStructuredBuffer<Surface> gRequestOut;
+RWBuffer<uint> gPoolPressure;
 RWBuffer<uint> gStats;
 
 StructuredBuffer<Surface> gPrimary;
@@ -122,8 +100,9 @@ float3 sampleDirection(float3 normal, inout SampleGenerator rng, out float pdf)
     return local.x * tangent + local.y * bitangent + local.z * normal;
 }
 
-Surface loadSurface(HitInfo hit, float3 view)
+Surface loadSurfaceWithEmission(HitInfo hit, float3 view, out float3 emission)
 {
+    emission = 0.f;
     Surface surface = {};
     if (!hit.isValid() || hit.getType() != HitType::Triangle)
         return surface;
@@ -141,8 +120,16 @@ Surface loadSurface(HitInfo hit, float3 view)
     surface.valid = 1;
     surface.geometricNormal = sd.faceN;
     surface.normal = sd.frame.N;
-    surface.albedo = saturate(material.getProperties(sd).diffuseReflectionAlbedo);
+    let properties = material.getProperties(sd);
+    surface.albedo = saturate(properties.diffuseReflectionAlbedo);
+    emission = properties.emission;
     return surface;
+}
+
+Surface loadSurface(HitInfo hit, float3 view)
+{
+    float3 unused;
+    return loadSurfaceWithEmission(hit, view, unused);
 }
 
 Surface loadPrimary(uint2 pixel)
@@ -184,211 +171,7 @@ float3 directLighting(Surface surface, inout SampleGenerator rng)
     return visible ? light.Li * surface.albedo * (cosine * lightCount * M_1_PI) : float3(0.f);
 }
 
-int3 cellOf(float3 position)
-{
-    return int3(floor((position - gGridOrigin) / gCellSize));
-}
-
-uint bucketOf(int3 cell)
-{
-    uint3 bits = asuint(cell);
-    uint hash = (bits.x * 73856093u) ^ (bits.y * 19349663u) ^ (bits.z * 83492791u);
-    return hash & (gBucketCount - 1);
-}
-
-float surfelDistance(Surfel surfel, Surface surface)
-{
-    float3 offset = surface.position - surfel.position;
-    if (dot(surfel.geometricNormal, surface.geometricNormal) < 0.9f ||
-        dot(surfel.normal, surface.normal) < 0.8f ||
-        abs(dot(offset, surfel.geometricNormal)) > gCellSize * 0.1f ||
-        abs(dot(offset, surface.geometricNormal)) > gCellSize * 0.1f)
-        return FLT_MAX;
-
-    return length(offset) / gCellSize;
-}
-
-bool lookupSurfels(Surface surface, bool showDiscs, out float3 irradiance, out float3 discColor)
-{
-    const float discRadius = 0.33f;
-    float closestDisc = discRadius;
-    irradiance = 0.f;
-    discColor = 0.03f * surface.albedo;
-    float weightSum = 0.f;
-    int3 center = cellOf(surface.position);
-    for (int z = -1; z <= 1; ++z)
-    for (int y = -1; y <= 1; ++y)
-    for (int x = -1; x <= 1; ++x)
-    {
-        int3 cell = center + int3(x, y, z);
-        uint offset = bucketOf(cell) * kSlotsPerBucket;
-        for (uint i = 0; i < kSlotsPerBucket; ++i)
-        {
-            uint slot = offset + i;
-            Surfel surfel = gSurfels[slot];
-            if (surfel.occupied == 0 || any(cellOf(surfel.position) != cell))
-                continue;
-
-            float distance = surfelDistance(surfel, surface);
-            if (distance >= 1.f)
-                continue;
-
-            Irradiance cached = gCache[slot];
-            float confidence = saturate(float(cached.samples) / 16.f);
-            float kernel = 1.f - distance * distance;
-            float weight = kernel * kernel * confidence;
-            irradiance += weight * cached.value;
-            weightSum += weight;
-
-            if (showDiscs && distance < closestDisc)
-            {
-                closestDisc = distance;
-                float3 color = lerp(float3(0.95f, 0.27f, 0.06f), float3(0.1f, 0.83f, 0.58f), confidence);
-                float edge = 1.f - smoothstep(discRadius - 0.05f, discRadius, distance);
-                discColor = lerp(0.03f * surface.albedo, color, edge);
-            }
-        }
-    }
-
-    // Keep the fade at the edge of coverage, even when a pixel sees only one surfel.
-    irradiance /= max(weightSum, 0.15f);
-    return weightSum > 0.f;
-}
-
-bool lookupCache(Surface surface, out float3 irradiance)
-{
-    irradiance = 0.f;
-    if (gUseCache == 0)
-        return false;
-
-    count(Stat::Lookup);
-    float3 unused;
-    if (!lookupSurfels(surface, false, irradiance, unused))
-        return false;
-
-    count(Stat::CacheHit);
-    return true;
-}
-
-uint2 tilePixel(uint tileIndex)
-{
-    uint2 tile = uint2(tileIndex % gTileDim.x, tileIndex / gTileDim.x);
-    uint offset = (gFrame + tileIndex * 13u) % (kTileSize * kTileSize);
-    return min(tile * kTileSize + uint2(offset % kTileSize, offset / kTileSize), gFrameDim - 1);
-}
-
-Surface loadProposal(uint index, uint tileCount)
-{
-    if (index < tileCount)
-        return loadPrimary(tilePixel(index));
-    return gRequests[index - tileCount];
-}
-
-[numthreads(64, 1, 1)]
-void resetCache(uint slot : SV_DispatchThreadID)
-{
-    if (slot < gBucketCount * kSlotsPerBucket)
-    {
-        gSurfelOut[slot] = {};
-        gCacheOut[slot] = {};
-    }
-}
-
-[numthreads(64, 1, 1)]
-void proposeSurfels(uint index : SV_DispatchThreadID)
-{
-    uint tileCount = gTileDim.x * gTileDim.y;
-    if (index >= tileCount + min(gRequestCount[0], gRequestCapacity))
-        return;
-
-    bool primary = index < tileCount;
-    Surface surface = loadProposal(index, tileCount);
-    if (surface.valid != 0)
-    {
-        // Alternate which source has priority when both want the same bucket.
-        uint priority = primary == ((gFrame & 1) == 0) ? 0 : 0x80000000u;
-        InterlockedMin(gProposals[bucketOf(cellOf(surface.position))], priority | index);
-    }
-}
-
-[numthreads(64, 1, 1)]
-void updateIrradiance(uint slot : SV_DispatchThreadID)
-{
-    uint capacity = gBucketCount * kSlotsPerBucket;
-    if (slot >= capacity)
-        return;
-
-    Irradiance updated = gCache[slot];
-    Surfel surfel = gSurfels[slot];
-    uint relativeIndex = (slot + capacity - gUpdateStart) % capacity;
-    if (surfel.occupied != 0 && relativeIndex < gUpdateBudget)
-    {
-        SampleGenerator rng = SampleGenerator(uint2(slot, 0x5a5au), gFrame);
-        float pdf;
-        float3 direction = sampleDirection(surfel.normal, rng, pdf);
-        float3 incident = 0.f;
-        if (dot(surfel.geometricNormal, direction) > 0.f)
-        {
-            count(Stat::CacheRay);
-            Surface hit = traceSurface(Ray(computeRayOrigin(surfel.position, surfel.geometricNormal), direction));
-            if (hit.valid != 0)
-            {
-                GISample bounce = {};
-                bounce.surface = hit;
-                bounce.direct = directLighting(hit, rng);
-                float3 irradiance;
-                lookupCache(hit, irradiance);
-                bounce.setIrradiance(irradiance);
-                incident = bounce.radiance();
-            }
-        }
-        updated.samples = min(updated.samples + 1, kMaxIrradianceSamples);
-        updated.value = lerp(updated.value, M_PI * incident, 1.f / updated.samples);
-    }
-    gCacheOut[slot] = updated;
-}
-
-[numthreads(64, 1, 1)]
-void allocateSurfels(uint bucket : SV_DispatchThreadID)
-{
-    if (bucket >= gBucketCount || gProposals[bucket] == kEmpty)
-        return;
-
-    uint index = gProposals[bucket] & 0x7fffffffu;
-    uint tileCount = gTileDim.x * gTileDim.y;
-    Surface surface = loadProposal(index, tileCount);
-    int3 cell = cellOf(surface.position);
-    uint slot = kEmpty;
-    uint oldestAge = kEvictionAge - 1;
-    for (uint i = 0; i < kSlotsPerBucket; ++i)
-    {
-        uint currentSlot = bucket * kSlotsPerBucket + i;
-        Surfel current = gSurfelOut[currentSlot];
-        if (current.occupied == 0)
-        {
-            slot = currentSlot;
-            oldestAge = kEmpty;
-        }
-        else if (all(cellOf(current.position) == cell) && surfelDistance(current, surface) < 0.5f)
-        {
-            current.lastRequested = gFrame;
-            gSurfelOut[currentSlot] = current;
-            return;
-        }
-        else if (gAllowSurfelEviction != 0 && gFrame - current.lastRequested > oldestAge)
-        {
-            slot = currentSlot;
-            oldestAge = gFrame - current.lastRequested;
-        }
-    }
-
-    if (slot != kEmpty)
-    {
-        Surfel surfel = {surface.position, 1, surface.normal, gFrame, surface.geometricNormal};
-        gSurfelOut[slot] = surfel;
-        gCacheOut[slot] = {};
-    }
-}
+#include "SurfelCache.slangh"
 
 bool visibleConnection(Surface receiver, Surface endpoint)
 {
@@ -474,13 +257,6 @@ void generateCandidates(uint2 pixel : SV_DispatchThreadID)
                 bool hit = lookupCache(candidate.surface, irradiance);
                 status = hit ? float3(0.1f, 0.85f, 0.38f) : float3(0.9f, 0.46f, 0.06f);
                 candidate.setIrradiance(irradiance);
-                if (!hit && gUpdateCache != 0)
-                {
-                    uint slot;
-                    InterlockedAdd(gRequestCount[0], 1, slot);
-                    if (slot < gRequestCapacity)
-                        gRequestOut[slot] = candidate.surface;
-                }
                 target = luminance(contribution(primary, candidate, geometry));
             }
         }

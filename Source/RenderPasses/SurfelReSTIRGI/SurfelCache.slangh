@@ -1,0 +1,437 @@
+#include "SurfelGrid.slangh"
+
+float3 localDirection(float3 normal, float3 direction)
+{
+    float3 tangent, bitangent;
+    branchlessONB(normal, tangent, bitangent);
+    return float3(dot(tangent, direction), dot(bitangent, direction), dot(normal, direction));
+}
+
+uint directionBin(float3 local)
+{
+    float angle = frac(atan2(local.y, local.x) * (0.5f * M_1_PI) + 1.f);
+    uint2 bin = min(uint2(float2(angle, saturate(local.z)) * kDirectionSide), kDirectionSide - 1);
+    return bin.x + bin.y * kDirectionSide;
+}
+
+float geometryWeight(Surfel surfel, Surface surface, out float distance)
+{
+    distance = length(surface.position - surfel.position);
+    if (distance >= surfel.radius)
+        return 0.f;
+    return smoothstep(0.f, 1.f, saturate(dot(surfel.normal, surface.normal)) * (1.f - distance / surfel.radius));
+}
+
+float visibilityWeight(Surfel surfel, uint slot, float3 point, float distance)
+{
+    return 1.f;
+}
+
+bool lookupSurfels(Surface surface, bool showDiscs, out float3 irradiance, out float3 discColor)
+{
+    irradiance = 0.f;
+    discColor = 0.03f * surface.albedo;
+    int3 key;
+    uint cell = lookupCell(surface.position, key);
+    if (cell == kEmpty)
+        return false;
+
+    float weightSum = 0.f;
+    float closest = 1.f;
+    CellRange range = gCellRanges[cell];
+    for (uint i = 0; i < range.count; ++i)
+    {
+        uint slot = entrySlot(gCellEntries[range.offset + i], key);
+        if (slot == kEmpty)
+            continue;
+        Surfel surfel = gSurfels[slot];
+        float distance;
+        float weight = geometryWeight(surfel, surface, distance);
+        if (weight <= 0.f)
+            continue;
+        Irradiance cached = gCache[slot];
+        float confidence = saturate(cached.samples / 8.f);
+        weight *= confidence * visibilityWeight(surfel, slot, surface.position, distance);
+        irradiance += weight * cached.mean;
+        weightSum += weight;
+
+        float discDistance = distance / surfel.radius * 3.f;
+        if (showDiscs && discDistance < closest)
+        {
+            closest = discDistance;
+            float3 color = lerp(float3(0.95f, 0.27f, 0.06f), float3(0.1f, 0.83f, 0.58f), confidence);
+            discColor = lerp(0.03f * surface.albedo, color, 1.f - smoothstep(0.85f, 1.f, discDistance));
+        }
+    }
+    irradiance /= max(weightSum, 1e-5f);
+    return weightSum > 1e-5f;
+}
+
+bool lookupCache(Surface surface, out float3 irradiance)
+{
+    irradiance = 0.f;
+    if (gUseCache == 0)
+        return false;
+    count(Stat::Lookup);
+    float3 unused;
+    if (!lookupSurfels(surface, false, irradiance, unused))
+        return false;
+    count(Stat::CacheHit);
+    return true;
+}
+
+void clearDirectionBins(uint slot)
+{
+    for (uint i = 0; i < kDirectionCount; ++i)
+        gDirectionsOut[slot * kDirectionCount + i] = 0.f;
+}
+
+[numthreads(64, 1, 1)]
+void resetCache(uint slot : SV_DispatchThreadID)
+{
+    if (slot >= kSurfelCapacity)
+        return;
+    gSurfelOut[slot] = {};
+    gCacheOut[slot] = {};
+    gActivity[slot] = 0;
+    clearDirectionBins(slot);
+}
+
+float surfelRadius(float3 position)
+{
+    float projectedRadius = distance(position, gCameraPosition) * gPixelSpread * 16.f;
+    return clamp(projectedRadius, 0.15f * gCellSize, 0.65f * gCellSize);
+}
+
+[numthreads(64, 1, 1)]
+void maintainSurfels(uint slot : SV_DispatchThreadID)
+{
+    if (slot >= kSurfelCapacity)
+        return;
+
+    Surfel surfel = gSurfelOut[slot];
+    uint activity = gActivity[slot];
+    gActivity[slot] = 0;
+    if (surfel.radius > 0.f)
+    {
+        if ((activity & 1u) != 0)
+            surfel.lastSeen = gFrame;
+        float radius = surfelRadius(surfel.position);
+        if ((activity & 1u) != 0)
+            surfel.radius = lerp(surfel.radius, radius, 0.1f);
+        uint unseen = gFrame - surfel.lastSeen;
+        if (unseen >= 1200 || ((activity & 2u) != 0 && gFrame - surfel.created > 60) ||
+            (gPoolPressure[0] != 0 && unseen > 60 && dot(surfel.position - gCameraPosition, gCameraForward) < 0.f))
+            surfel.radius = 0.f;
+        gSurfelOut[slot] = surfel;
+    }
+    uint index;
+    if (surfel.radius > 0.f)
+    {
+        InterlockedAdd(gCounters[4], 1, index);
+        gActiveSlots[index] = slot;
+    }
+    else
+    {
+        InterlockedAdd(gCounters[0], 1, index);
+        gFreeSlots[index] = slot;
+    }
+}
+
+groupshared uint groupMinCoverage;
+groupshared uint groupMaxCoverage;
+
+[numthreads(16, 16, 1)]
+void findCoverage(uint2 lane : SV_GroupThreadID, uint2 group : SV_GroupID)
+{
+    uint index = lane.x + lane.y * 16;
+    if (index == 0)
+    {
+        groupMinCoverage = kEmpty;
+        groupMaxCoverage = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint2 halfPixel = group * 16 + lane;
+    uint2 pixel = min(2 * halfPixel + uint2(gFrame & 1u, (gFrame >> 1) & 1u), gFrameDim - 1);
+    float coverage = 0.f;
+    float strongest = 0.f;
+    uint strongestSlot = kEmpty;
+    if (all(halfPixel < (gFrameDim + 1) / 2))
+    {
+        Surface surface = loadPrimary(pixel);
+        if (surface.valid != 0)
+        {
+            int3 key;
+            uint cell = lookupCell(surface.position, key);
+            if (cell != kEmpty)
+            {
+                CellRange range = gCellRanges[cell];
+                for (uint i = 0; i < range.count; ++i)
+                {
+                    uint slot = entrySlot(gCellEntries[range.offset + i], key);
+                    if (slot == kEmpty)
+                        continue;
+                    float distance;
+                    float weight = geometryWeight(gSurfels[slot], surface, distance);
+                    coverage += weight;
+                    if (weight > 0.f)
+                        InterlockedOr(gActivity[slot], 1u);
+                    if (weight > strongest)
+                    {
+                        strongest = weight;
+                        strongestSlot = slot;
+                    }
+                }
+                // Rotate tie breaks between otherwise equivalent pixels as the cache fills in.
+                uint priority = (index + gFrame * 73u + group.x * 17u + group.y * 233u) & 255u;
+                InterlockedMin(groupMinCoverage, (asuint(coverage) & 0xffffff00u) | priority);
+                InterlockedMax(groupMaxCoverage, asuint(coverage));
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index == 0)
+    {
+        uint proposal = kEmpty;
+        float minCoverage = asfloat(groupMinCoverage & 0xffffff00u);
+        if (groupMinCoverage != kEmpty && minCoverage < kTargetCoverage)
+        {
+            uint tieOffset = gFrame * 73u + group.x * 17u + group.y * 233u;
+            uint winner = ((groupMinCoverage & 255u) - tieOffset) & 255u;
+            uint2 selected = min(2 * (group * 16 + uint2(winner % 16, winner / 16)) +
+                                    uint2(gFrame & 1u, (gFrame >> 1) & 1u), gFrameDim - 1);
+            SampleGenerator rng = SampleGenerator(selected, gFrame);
+            if (sampleNext1D(rng) < saturate(0.3f * (kTargetCoverage - minCoverage)))
+                proposal = selected.y * gFrameDim.x + selected.x;
+        }
+        gProposals[group.y * gTileDim.x + group.x] = proposal;
+    }
+    if (coverage > 4.f && asuint(coverage) == groupMaxCoverage && strongestSlot != kEmpty)
+        InterlockedOr(gActivity[strongestSlot], 2u);
+}
+
+[numthreads(64, 1, 1)]
+void allocateSurfels(uint index : SV_DispatchThreadID)
+{
+    if (index >= gTileDim.x * gTileDim.y)
+        return;
+    uint proposal = gProposals[index];
+    if (proposal == kEmpty)
+        return;
+    uint freeIndex;
+    InterlockedAdd(gCounters[1], 1, freeIndex);
+    if (freeIndex >= gCounters[0])
+    {
+        InterlockedOr(gPoolPressure[0], 1u);
+        return;
+    }
+
+    uint2 pixel = uint2(proposal % gFrameDim.x, proposal / gFrameDim.x);
+    Surface surface = loadPrimary(pixel);
+    uint slot = gFreeSlots[freeIndex];
+    Surfel surfel;
+    surfel.position = surface.position;
+    surfel.normal = surface.normal;
+    surfel.geometricNormal = surface.geometricNormal;
+    surfel.created = gFrame;
+    surfel.lastSeen = gFrame;
+    surfel.radius = surfelRadius(surface.position);
+    gSurfelOut[slot] = surfel;
+    gCacheOut[slot] = {};
+    clearDirectionBins(slot);
+}
+
+void integrateRadiance(float3 sampleValue, uint rays, inout Irradiance cache)
+{
+    if (cache.samples == 0)
+    {
+        cache.mean = sampleValue;
+        cache.shortMean = sampleValue;
+        cache.variance = max(1e-3f, sampleValue * sampleValue);
+        cache.blendReduction = 1.f;
+        cache.inconsistency = 1.f;
+    }
+    else
+    {
+        float3 deviation = sqrt(max(1e-5f, cache.variance));
+        sampleValue = min(sampleValue, 0.1f + cache.shortMean + 8.f * deviation);
+        const float shortBlend = 0.04f;
+        float3 delta = sampleValue - cache.shortMean;
+        cache.shortMean += shortBlend * delta;
+        cache.variance = max(1e-5f, lerp(cache.variance, delta * (sampleValue - cache.shortMean), 0.5f * shortBlend));
+        deviation = sqrt(cache.variance);
+        float difference = luminance(abs(cache.mean - cache.shortMean) / deviation);
+        cache.inconsistency = lerp(cache.inconsistency, difference, 0.08f);
+        float reduction = clamp(luminance(0.5f * cache.shortMean / deviation), 1.f / 32.f, 1.f);
+        float catchUp = clamp(smoothstep(0.f, 1.f, difference * max(0.02f, cache.inconsistency - 0.2f)), 1.f / 256.f, 1.f);
+        float warmup = rays / float(cache.samples + rays);
+        cache.mean = lerp(cache.mean, sampleValue, max(catchUp * cache.blendReduction, warmup));
+        cache.blendReduction = lerp(cache.blendReduction, reduction, 0.1f);
+    }
+    cache.samples = min(cache.samples + rays, 65535u);
+}
+
+float3 sampleGuided(Surfel surfel, uint slot, uint rayCount, inout SampleGenerator rng, out float pdf)
+{
+    float3 tangent, bitangent;
+    branchlessONB(surfel.normal, tangent, bitangent);
+    float cdf[kDirectionCount];
+    float total = 0.f;
+    if (rayCount > 16)
+    {
+        for (uint i = 0; i < kDirectionCount; ++i)
+        {
+            total += gDirections[slot * kDirectionCount + i].x;
+            cdf[i] = total;
+        }
+    }
+
+    float3 local;
+    if (total > 1e-5f && sampleNext1D(rng) < 0.5f)
+    {
+        float choice = sampleNext1D(rng) * total;
+        uint bin = 0;
+        while (bin + 1 < kDirectionCount && cdf[bin] <= choice)
+            ++bin;
+        float2 uv = (float2(bin % kDirectionSide, bin / kDirectionSide) + sampleNext2D(rng)) / kDirectionSide;
+        float phi = 2.f * M_PI * uv.x;
+        local = float3(sqrt(saturate(1.f - uv.y * uv.y)) * float2(cos(phi), sin(phi)), uv.y);
+        pdf = local.z * M_1_PI;
+    }
+    else
+    {
+        local = sample_cosine_hemisphere_concentric(sampleNext2D(rng), pdf);
+    }
+    if (total > 1e-5f)
+    {
+        uint bin = directionBin(local);
+        float binProbability = gDirections[slot * kDirectionCount + bin].x / total;
+        pdf = 0.5f * (pdf + binProbability * kDirectionCount * (0.5f * M_1_PI));
+    }
+    return local.x * tangent + local.y * bitangent + local.z * surfel.normal;
+}
+
+float3 shareIrradiance(Surfel surfel, uint slot, inout SampleGenerator rng, float3 current)
+{
+    int3 key;
+    uint cell = lookupCell(surfel.position, key);
+    if (cell == kEmpty)
+        return current;
+    CellRange range = gCellRanges[cell];
+    if (range.count <= 1)
+        return current;
+
+    float weightSum = 0.f;
+    float3 sum = 0.f;
+    const uint sampleCount = min(8u, range.count);
+    uint first = min(uint(sampleNext1D(rng) * range.count), range.count - 1);
+    for (uint i = 0; i < sampleCount; ++i)
+    {
+        uint neighbor = gCellEntries[range.offset + (first + i) % range.count];
+        if (neighbor == slot || gCache[neighbor].samples == 0)
+            continue;
+        Surfel other = gSurfels[neighbor];
+        float separation = length(other.position - surfel.position);
+        float weight = saturate(dot(other.normal, surfel.normal)) * saturate(1.f - separation / (2.f * surfel.radius));
+        sum += weight * gCache[neighbor].mean;
+        weightSum += weight;
+    }
+    return weightSum > 1e-5f ? lerp(current, sum / weightSum, 0.15f) : current;
+}
+
+float3 traceSurfel(Surfel surfel, float3 direction, uint depthLimit, inout SampleGenerator rng, out float distance)
+{
+    distance = surfel.radius;
+    float3 result = 0.f;
+    float3 throughput = 1.f;
+    float3 origin = computeRayOrigin(surfel.position, surfel.geometricNormal);
+    for (uint bounce = 0; bounce < depthLimit; ++bounce)
+    {
+        count(Stat::CacheRay);
+        SceneRayQuery<0> query;
+        float hitT;
+        HitInfo hitInfo = query.traceRay(Ray(origin, direction), hitT);
+        if (bounce == 0 && hitInfo.isValid())
+            distance = hitT;
+        if (!hitInfo.isValid())
+        {
+            if (gUseEnvLight != 0)
+                result += throughput * gScene.envMap.eval(direction);
+            break;
+        }
+        float3 emission;
+        Surface hit = loadSurfaceWithEmission(hitInfo, -direction, emission);
+        if (hit.valid == 0)
+            break;
+        result += throughput * (emission + directLighting(hit, rng));
+        throughput *= hit.albedo;
+        if (bounce + 1 == depthLimit)
+        {
+            float3 irradiance;
+            lookupCache(hit, irradiance);
+            result += throughput * (M_1_PI * irradiance);
+            break;
+        }
+        float pdf;
+        direction = sampleDirection(hit.normal, rng, pdf);
+        if (dot(hit.geometricNormal, direction) <= 0.f)
+            break;
+        origin = computeRayOrigin(hit.position, hit.geometricNormal);
+    }
+    return result;
+}
+
+[numthreads(64, 1, 1)]
+void updateIrradiance(uint index : SV_DispatchThreadID)
+{
+    uint activeCount = gCounters[4];
+    // Rotate through the compact active list even when the pool is mostly empty.
+    if (index >= activeCount || index >= gUpdateBudget * 2)
+        return;
+    uint slot = gActiveSlots[(index + gUpdateStart) % activeCount];
+    Surfel surfel = gSurfels[slot];
+    Irradiance cache = gCache[slot];
+    uint unseen = gFrame - surfel.lastSeen;
+    bool sleeping = unseen > 30;
+    uint requested = uint(lerp(4.f, 64.f, saturate(length(cache.variance) * 1.2f)));
+    if (sleeping || unseen > 1)
+        requested = max(1u, requested / 4);
+    if (gFrame - surfel.created < 20)
+        requested = 64;
+    uint depthLimit = sleeping ? 5 : 3;
+    uint offset;
+    InterlockedAdd(gCounters[3], requested, offset);
+    if (offset >= gUpdateBudget)
+        return;
+    uint rayCount = min(requested, gUpdateBudget - offset);
+    SampleGenerator rng = SampleGenerator(uint2(slot, 0x5a5au), gFrame);
+    float3 sum = 0.f;
+    uint batch = 0;
+    for (uint i = 0; i < rayCount; ++i)
+    {
+        float pdf;
+        float3 direction = sampleGuided(surfel, slot, rayCount, rng, pdf);
+        float cosine = max(0.f, dot(surfel.normal, direction));
+        if (dot(surfel.geometricNormal, direction) > 0.f && pdf > 0.f)
+        {
+            float distance;
+            float3 radiance = traceSurfel(surfel, direction, depthLimit, rng, distance);
+            radiance *= min(1.f, 10000.f / max(1e-5f, luminance(radiance)));
+            sum += radiance * (cosine / pdf);
+            uint bin = slot * kDirectionCount + directionBin(localDirection(surfel.normal, direction));
+            float2 previous = gDirectionsOut[bin];
+            gDirectionsOut[bin] = float2(lerp(previous.x, luminance(radiance) * cosine, previous.y > 0.f ? 0.1f : 1.f), 1.f);
+        }
+        ++batch;
+        if (batch == max(4u, rayCount / 4) || i + 1 == rayCount)
+        {
+            integrateRadiance(sum / batch, batch, cache);
+            sum = 0.f;
+            batch = 0;
+        }
+    }
+    cache.mean = shareIrradiance(surfel, slot, rng, cache.mean);
+    gCacheOut[slot] = cache;
+}

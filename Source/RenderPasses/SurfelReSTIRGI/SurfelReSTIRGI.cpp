@@ -13,10 +13,12 @@ using namespace Falcor;
 
 namespace
 {
-constexpr uint32_t kBucketCount = 8192;
-constexpr uint32_t kCapacity = kBucketCount * 4;
-constexpr uint32_t kRequestCapacity = 8192;
-constexpr uint32_t kTileSize = 8;
+constexpr uint32_t kCapacity = 150000;
+constexpr uint32_t kGridCellCount = 64 * 64 * (64 + 6 * 16);
+constexpr uint32_t kReferencesPerSurfel = 64;
+constexpr uint32_t kDirectionCount = 36;
+constexpr uint32_t kMaxRayBudget = kCapacity * 64;
+constexpr uint32_t kCoverageTile = 16;
 constexpr std::array kOutputs = {
     "direct", "indirect", "color", "surfelOnly", "surfelDiscs",
     "surfaceAlbedo", "surfaceNormal", "surfaceDepth", "candidateIndirect", "candidateStatus", "temporalIndirect", "historySamples"
@@ -50,7 +52,7 @@ public:
         mUseTemporal = props.get("useTemporal", true);
         mUseSpatial = props.get("useSpatial", true);
         mCollectStats = props.get("collectStats", false);
-        mSurfelRayBudget = std::clamp(props.get("surfelRayBudget", 16384u), 1u, kCapacity);
+        mSurfelRayBudget = std::clamp(props.get("surfelRayBudget", 16384u), 1u, kMaxRayBudget);
         mCellSize = props.get("cellSize", 0.f);
         FALCOR_CHECK(mCellSize >= 0.f && std::isfinite(mCellSize), "cellSize must be finite and nonnegative.");
         FALCOR_CHECK(
@@ -106,7 +108,7 @@ public:
         widget.checkbox("Freeze surfel cache", mFreezeCache);
         mOptionsChanged |= widget.checkbox("Temporal reuse", mUseTemporal);
         mOptionsChanged |= widget.checkbox("Spatial reuse", mUseSpatial);
-        mOptionsChanged |= widget.var("Surfel ray budget", mSurfelRayBudget, 1u, kCapacity);
+        mOptionsChanged |= widget.var("Surfel ray budget", mSurfelRayBudget, 1u, kMaxRayBudget);
         if (widget.button("Reset cache and history"))
         {
             mResetCache = true;
@@ -151,12 +153,14 @@ public:
         if ((updates & UpdateFlags::RecompileNeeded) != UpdateFlags::None)
             invalidatePrograms();
 
-        const auto cacheChanges = UpdateFlags::GeometryChanged | UpdateFlags::GeometryMoved | UpdateFlags::MeshesChanged |
+        const bool geometryMoved = is_set(updates, UpdateFlags::GeometryMoved);
+        const auto cacheChanges = UpdateFlags::GeometryChanged | UpdateFlags::MeshesChanged |
+            UpdateFlags::GeometryMoved |
             UpdateFlags::MaterialsChanged | UpdateFlags::LightsMoved | UpdateFlags::LightIntensityChanged |
             UpdateFlags::LightPropertiesChanged | UpdateFlags::LightCountChanged | UpdateFlags::RenderSettingsChanged;
         if ((updates & cacheChanges) != UpdateFlags::None)
             mResetCache = true;
-        if (mResetCache || mOptionsChanged || is_set(updates, UpdateFlags::CameraSwitched))
+        if (mResetCache || mOptionsChanged || geometryMoved || is_set(updates, UpdateFlags::CameraSwitched))
             mHistoryValid = false;
 
         if (mOptionsChanged)
@@ -194,16 +198,24 @@ public:
             direct = mpDirectScratch;
         }
 
-        const auto& bounds = mpScene->getSceneBounds();
-        const float sceneDiameter = bounds.valid() ? 2.f * bounds.radius() : 0.f;
-        const float3 gridOrigin = bounds.valid() ? bounds.minPoint : float3(0.f);
-        const float cellSize = mCellSize > 0.f ? mCellSize : std::max(1e-4f, sceneDiameter / 48.f);
-        const uint2 tileDim((dim.x + kTileSize - 1) / kTileSize, (dim.y + kTileSize - 1) / kTileSize);
+        const uint2 halfDim = (dim + 1u) / 2u;
+        const uint2 tileDim = (halfDim + kCoverageTile - 1u) / kCoverageTile;
         const uint32_t next = mPrevious ^ 1;
         const uint32_t nextCache = mPreviousCache ^ 1;
         const bool updateCache = mUseCache && !mFreezeCache;
-        const bool allowSurfelEviction = is_set(updates, UpdateFlags::CameraMoved);
         const uint32_t publishedCache = updateCache ? nextCache : mPreviousCache;
+        const auto& camera = mpScene->getCamera();
+        const float3 cameraPosition = camera->getPosition();
+        const float3 cameraForward = normalize(camera->getTarget() - cameraPosition);
+        const float pixelSpread = camera->getFrameHeight() / std::max(1e-4f, camera->getFocalLength()) / float(dim.y);
+        if (mResetCache)
+        {
+            const auto& bounds = mpScene->getSceneBounds();
+            const float sceneDiameter = bounds.valid() ? 2.f * bounds.radius() : 0.f;
+            mCacheCellSize = mCellSize > 0.f ? mCellSize : std::max(1e-4f, sceneDiameter / 48.f);
+        }
+        if (mResetCache || updateCache)
+            mGridOrigin = cameraPosition;
 
         const auto dispatch = [&](const ref<ComputePass>& pass, const char* name, uint3 threads, auto bind)
         {
@@ -213,13 +225,10 @@ public:
             frame["gFrameDim"] = dim;
             frame["gTileDim"] = tileDim;
             frame["gFrame"] = mFrame;
-            frame["gBucketCount"] = kBucketCount;
-            frame["gRequestCapacity"] = kRequestCapacity;
             frame["gUpdateBudget"] = mSurfelRayBudget;
             frame["gUpdateStart"] = mUpdateStart;
             frame["gUseCache"] = uint32_t(mUseCache);
-            frame["gUpdateCache"] = uint32_t(updateCache);
-            frame["gAllowSurfelEviction"] = uint32_t(allowSurfelEviction);
+            frame["gUseEnvLight"] = uint32_t(mpScene->useEnvLight());
             frame["gUseTemporal"] = uint32_t(mUseTemporal);
             frame["gUseSpatial"] = uint32_t(mUseSpatial);
             frame["gHistoryValid"] = uint32_t(mHistoryValid);
@@ -236,8 +245,11 @@ public:
             frame["gWriteTemporalIndirect"] = uint32_t(bool(temporal));
             frame["gWriteHistorySamples"] = uint32_t(bool(historySamples));
             frame["gUseAnalyticLights"] = uint32_t(mpScene->useAnalyticLights());
-            frame["gCellSize"] = cellSize;
-            frame["gGridOrigin"] = gridOrigin;
+            frame["gCellSize"] = mCacheCellSize;
+            frame["gGridOrigin"] = mGridOrigin;
+            frame["gCameraPosition"] = cameraPosition;
+            frame["gCameraForward"] = cameraForward;
+            frame["gPixelSpread"] = pixelSpread;
             bind(root);
             pass->execute(pContext, threads);
         };
@@ -251,6 +263,29 @@ public:
             root["gViewW"] = renderData.getTexture("viewW");
         };
 
+        const auto bindGrid = [&](const ShaderVar& root)
+        {
+            root["gSurfels"] = mpSurfels;
+            root["gCellRanges"] = mpCellRanges;
+            root["gCellEntries"] = mpCellEntries;
+        };
+        const auto bindCache = [&](const ShaderVar& root, uint32_t index)
+        {
+            bindGrid(root);
+            root["gCache"] = mCache[index];
+            if (auto directions = root["gDirections"]; directions.isValid())
+                directions = mDirections[index];
+        };
+        const auto allocateGrid = [&]
+        {
+            dispatch(mpAllocateGrid, "Allocate surfel grid ranges", uint3(kGridCellCount, 1, 1), [&](const ShaderVar& root)
+            {
+                root["gCounters"] = mpCounters;
+                root["gCellCounts"] = mpCellCounts;
+                root["gCellRangesOut"] = mpCellRanges;
+            });
+        };
+
         if (mCollectStats)
             pContext->clearUAV(mpStats->getUAV().get(), uint4(0));
         if (mResetCache)
@@ -259,43 +294,84 @@ public:
             {
                 root["gSurfelOut"] = mpSurfels;
                 root["gCacheOut"] = mCache[mPreviousCache];
+                root["gDirectionsOut"] = mDirections[mPreviousCache];
+                root["gActivity"] = mpActivity;
             });
-            pContext->clearUAV(mpRequestCount->getUAV().get(), uint4(0));
+            pContext->clearUAV(mpPoolPressure->getUAV().get(), uint4(0));
             mUpdateStart = 0;
+            if (!updateCache)
+            {
+                pContext->clearUAV(mpCounters->getUAV().get(), uint4(0));
+                pContext->clearUAV(mpCellCounts->getUAV().get(), uint4(0));
+                allocateGrid();
+            }
             mResetCache = false;
         }
 
         if (updateCache)
         {
-            pContext->clearUAV(mpProposals->getUAV().get(), uint4(~0u));
-            dispatch(mpPropose, "Propose surfels", uint3(tileDim.x * tileDim.y + kRequestCapacity, 1, 1), [&](const ShaderVar& root)
+            pContext->clearUAV(mpCounters->getUAV().get(), uint4(0));
+            dispatch(mpMaintain, "Maintain surfel pool", uint3(kCapacity, 1, 1), [&](const ShaderVar& root)
             {
-                bindScene(root);
-                bindSurfaceInputs(root);
-                root["gProposals"] = mpProposals;
-                root["gRequestCount"] = mpRequestCount;
-                root["gRequests"] = mpRequests;
+                root["gSurfelOut"] = mpSurfels;
+                root["gActivity"] = mpActivity;
+                root["gPoolPressure"] = mpPoolPressure;
+                root["gCounters"] = mpCounters;
+                root["gFreeSlots"] = mpFreeSlots;
+                root["gActiveSlots"] = mpActiveSlots;
             });
-            dispatch(mpUpdate, "Trace surfel irradiance", uint3(kCapacity, 1, 1), [&](const ShaderVar& root)
+            pContext->clearUAV(mpCellCounts->getUAV().get(), uint4(0));
+            dispatch(mpCountGrid, "Count surfels in intersecting cells", uint3(kCapacity, 1, 1), [&](const ShaderVar& root)
+            {
+                root["gSurfels"] = mpSurfels;
+                root["gCellCounts"] = mpCellCounts;
+            });
+            allocateGrid();
+            pContext->clearUAV(mpCellCounts->getUAV().get(), uint4(0));
+            dispatch(mpScatterGrid, "Write cell-to-surfel indices", uint3(kCapacity, 1, 1), [&](const ShaderVar& root)
+            {
+                root["gSurfels"] = mpSurfels;
+                root["gCellCounts"] = mpCellCounts;
+                root["gCellRanges"] = mpCellRanges;
+                root["gCellEntriesOut"] = mpCellEntries;
+            });
+
+            pContext->copyResource(mCache[nextCache].get(), mCache[mPreviousCache].get());
+            pContext->copyResource(mDirections[nextCache].get(), mDirections[mPreviousCache].get());
+            dispatch(mpUpdate, "Trace and integrate surfel irradiance", uint3(std::min(kCapacity, mSurfelRayBudget * 2), 1, 1), [&](const ShaderVar& root)
             {
                 bindScene(root);
+                bindCache(root, mPreviousCache);
                 mpSampleGenerator->bindShaderData(root);
                 root["gStats"] = mpStats;
-                root["gSurfels"] = mpSurfels;
-                root["gCache"] = mCache[mPreviousCache];
+                root["gCounters"] = mpCounters;
+                root["gActiveSlots"] = mpActiveSlots;
                 root["gCacheOut"] = mCache[nextCache];
+                root["gDirectionsOut"] = mDirections[nextCache];
             });
-            // Allocate only after irradiance update has finished reading the old slot identities.
-            dispatch(mpAllocate, "Allocate surfels", uint3(kBucketCount, 1, 1), [&](const ShaderVar& root)
+            dispatch(mpPropose, "Find least-covered pixels", uint3(tileDim * kCoverageTile, 1), [&](const ShaderVar& root)
             {
                 bindScene(root);
                 bindSurfaceInputs(root);
+                bindGrid(root);
+                mpSampleGenerator->bindShaderData(root);
                 root["gProposals"] = mpProposals;
-                root["gRequests"] = mpRequests;
+                root["gActivity"] = mpActivity;
+            });
+            pContext->clearUAV(mpPoolPressure->getUAV().get(), uint4(0));
+            // New surfels join the spatial index on the next update.
+            dispatch(mpAllocate, "Allocate surfels", uint3(tileDim.x * tileDim.y, 1, 1), [&](const ShaderVar& root)
+            {
+                bindScene(root);
+                bindSurfaceInputs(root);
+                root["gCounters"] = mpCounters;
+                root["gFreeSlots"] = mpFreeSlots;
+                root["gPoolPressure"] = mpPoolPressure;
+                root["gProposals"] = mpProposals;
                 root["gSurfelOut"] = mpSurfels;
                 root["gCacheOut"] = mCache[nextCache];
+                root["gDirectionsOut"] = mDirections[nextCache];
             });
-            pContext->clearUAV(mpRequestCount->getUAV().get(), uint4(0));
         }
 
         dispatch(mpCandidates, "Generate GI candidates", uint3(dim, 1), [&](const ShaderVar& root)
@@ -304,10 +380,7 @@ public:
             bindSurfaceInputs(root);
             mpSampleGenerator->bindShaderData(root);
             root["gStats"] = mpStats;
-            root["gSurfels"] = mpSurfels;
-            root["gCache"] = mCache[publishedCache];
-            root["gRequestCount"] = mpRequestCount;
-            root["gRequestOut"] = mpRequests;
+            bindCache(root, publishedCache);
             root["gPrimaryOut"] = mPrimary[next];
             root["gReservoirOut"] = mpInitial;
             root["gDirect"] = direct;
@@ -322,8 +395,7 @@ public:
             bindScene(root);
             mpSampleGenerator->bindShaderData(root);
             root["gStats"] = mpStats;
-            root["gSurfels"] = mpSurfels;
-            root["gCache"] = mCache[publishedCache];
+            bindCache(root, publishedCache);
             root["gMotion"] = renderData.getTexture("mvec");
             root["gPrimary"] = mPrimary[next];
             root["gPreviousPrimary"] = mPrimary[mPrevious];
@@ -345,8 +417,7 @@ public:
             root["gColor"] = color;
             root["gSurfelOnly"] = surfelOnly;
             root["gSurfelDiscs"] = surfelDiscs;
-            root["gSurfels"] = mpSurfels;
-            root["gCache"] = mCache[publishedCache];
+            bindCache(root, publishedCache);
         });
 
         if (mCollectStats)
@@ -354,7 +425,7 @@ public:
         if (updateCache)
         {
             mPreviousCache = nextCache;
-            mUpdateStart = (mUpdateStart + mSurfelRayBudget) % kCapacity;
+            mUpdateStart = (mUpdateStart + mSurfelRayBudget * 2) % kCapacity;
         }
         mPrevious = next;
         mHistoryValid = true;
@@ -398,7 +469,11 @@ private:
             return ComputePass::create(mpDevice, desc, defines, true);
         };
         mpReset = create("resetCache");
-        mpPropose = create("proposeSurfels");
+        mpMaintain = create("maintainSurfels");
+        mpCountGrid = create("countGrid");
+        mpAllocateGrid = create("allocateGrid");
+        mpScatterGrid = create("scatterGrid");
+        mpPropose = create("findCoverage");
         mpUpdate = create("updateIrradiance");
         mpAllocate = create("allocateSurfels");
         mpCandidates = create("generateCandidates");
@@ -407,9 +482,16 @@ private:
         mpSurfels = mpDevice->createStructuredBuffer(mpReset->getRootVar()["gSurfelOut"], kCapacity);
         for (auto& cache : mCache)
             cache = mpDevice->createStructuredBuffer(mpReset->getRootVar()["gCacheOut"], kCapacity);
-        mpRequests = mpDevice->createStructuredBuffer(mpCandidates->getRootVar()["gRequestOut"], kRequestCapacity);
-        mpRequestCount = mpDevice->createTypedBuffer<uint32_t>(1);
-        mpProposals = mpDevice->createTypedBuffer<uint32_t>(kBucketCount);
+        for (auto& directions : mDirections)
+            directions = mpDevice->createStructuredBuffer(mpReset->getRootVar()["gDirectionsOut"], kCapacity * kDirectionCount);
+        mpCellRanges = mpDevice->createStructuredBuffer(mpAllocateGrid->getRootVar()["gCellRangesOut"], kGridCellCount);
+        mpCellEntries = mpDevice->createStructuredBuffer(mpScatterGrid->getRootVar()["gCellEntriesOut"], kCapacity * kReferencesPerSurfel);
+        mpCellCounts = mpDevice->createTypedBuffer<uint32_t>(kGridCellCount);
+        mpActivity = mpDevice->createTypedBuffer<uint32_t>(kCapacity);
+        mpFreeSlots = mpDevice->createTypedBuffer<uint32_t>(kCapacity);
+        mpActiveSlots = mpDevice->createTypedBuffer<uint32_t>(kCapacity);
+        mpCounters = mpDevice->createTypedBuffer<uint32_t>(5);
+        mpPoolPressure = mpDevice->createTypedBuffer<uint32_t>(1);
         mpStats = mpDevice->createTypedBuffer<uint32_t>(kStats.size());
     }
 
@@ -423,10 +505,13 @@ private:
         for (auto& buffer : mPrimary)
             buffer = mpDevice->createStructuredBuffer(root["gPrimaryOut"], count);
 
-        mBufferBytes = mpInitial->getSize() + mpSurfels->getSize() + mpRequests->getSize() +
-            mpRequestCount->getSize() + mpProposals->getSize() + mpStats->getSize();
+        const uint2 tileDim = ((dim + 1u) / 2u + kCoverageTile - 1u) / kCoverageTile;
+        mpProposals = mpDevice->createTypedBuffer<uint32_t>(tileDim.x * tileDim.y);
+        mBufferBytes = mpInitial->getSize() + mpSurfels->getSize() + mpCellRanges->getSize() + mpCellEntries->getSize() +
+            mpCellCounts->getSize() + mpFreeSlots->getSize() + mpActiveSlots->getSize() + mpActivity->getSize() + mpCounters->getSize() +
+            mpPoolPressure->getSize() + mpProposals->getSize() + mpStats->getSize();
         for (size_t i = 0; i < 2; ++i)
-            mBufferBytes += mTemporal[i]->getSize() + mPrimary[i]->getSize() + mCache[i]->getSize();
+            mBufferBytes += mTemporal[i]->getSize() + mPrimary[i]->getSize() + mCache[i]->getSize() + mDirections[i]->getSize();
         mFrameDim = dim;
         mpDirectScratch = nullptr;
         mHistoryValid = false;
@@ -435,9 +520,11 @@ private:
     ref<Scene> mpScene;
     ref<Texture> mpDirectScratch;
     ref<SampleGenerator> mpSampleGenerator;
-    ref<ComputePass> mpReset, mpPropose, mpUpdate, mpAllocate, mpCandidates, mpTemporal, mpShade;
-    ref<Buffer> mpSurfels, mpRequests, mpRequestCount, mpProposals, mpStats, mpInitial;
-    std::array<ref<Buffer>, 2> mCache, mTemporal, mPrimary;
+    ref<ComputePass> mpReset, mpMaintain, mpCountGrid, mpAllocateGrid, mpScatterGrid;
+    ref<ComputePass> mpPropose, mpUpdate, mpAllocate, mpCandidates, mpTemporal, mpShade;
+    ref<Buffer> mpSurfels, mpCellRanges, mpCellEntries, mpCellCounts, mpFreeSlots, mpActiveSlots, mpActivity;
+    ref<Buffer> mpCounters, mpPoolPressure, mpProposals, mpStats, mpInitial;
+    std::array<ref<Buffer>, 2> mCache, mDirections, mTemporal, mPrimary;
     std::array<uint32_t, kStats.size()> mStats{};
     size_t mBufferBytes = 0;
     uint2 mFrameDim = {};
@@ -447,6 +534,8 @@ private:
     uint32_t mUpdateStart = 0;
     uint32_t mSurfelRayBudget = 0;
     float mCellSize = 0.f;
+    float mCacheCellSize = 0.f;
+    float3 mGridOrigin = {};
     bool mUseCache = true;
     bool mFreezeCache = false;
     bool mUseTemporal = true;

@@ -1,0 +1,30 @@
+static const uint kSurfelCapacity = 150000;
+static const uint kGridWidth = 64;
+static const uint kGridLayers = 16;
+static const uint kGridCellCount = kGridWidth * kGridWidth * (kGridWidth + 6 * kGridLayers);
+static const uint kReferencesPerSurfel = 64;
+static const uint kDirectionSide = 6;
+static const float kTargetCoverage = 2.f;
+typedef uint CellEntry;
+static const uint kDirectionCount = kDirectionSide * kDirectionSide;
+static const uint kEmpty = 0xffffffffu;
+
+struct Surfel
+{
+    float3 position;
+    float radius;
+    float3 normal;
+    uint created;
+    float3 geometricNormal;
+    uint lastSeen;
+};
+
+struct Irradiance
+{
+    float3 mean;
+    float3 shortMean;
+    float3 variance;
+    float blendReduction;
+    float inconsistency;
+    uint samples;
+};

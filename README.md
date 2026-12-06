@@ -14,6 +14,12 @@
 - [C++ 和 Slang 实现](Source/RenderPasses/SurfelReSTIRGI) 包含渲染 Pass、缓存更新和蓄水池重采样。
 - [学习版渲染图](scripts/SurfelReSTIRGI_Study.py) 提供 12 个阶段输出，包括面元圆片、初始候选、时间复用、空间复用和最终合成。
 
+## SurfelPlus 面元缓存
+
+本分支在二次命中点查询按 SurfelPlus 方式构建的缓存。相机周围使用中央立方体和六个外部方向区域，外部格子随距离变粗。面元半径按屏幕投影缩放，再登记到相交的格子。生成阶段按半分辨率覆盖率选点，生命周期考虑可见性、覆盖过剩和空闲池压力。每个面元按方差、年龄和可见性最多请求 64 条射线。方向图积累每面元 6×6 个半球方向区间，更新时用方向引导与余弦采样的混合 PDF。射线可显式追踪多次反弹，末端读取上一帧缓存。用分批 MSME 和邻近面元辐照度共享更新缓存。
+
+本实现使用 Falcor 的内联光线查询和 150,000 个面元槽。格宽默认按场景尺度计算，可用 `cellSize` 覆盖。`surfelRayBudget` 默认最多发射 16,384 条起始面元射线，统计中的 `Surfel update rays` 还包含其后续反弹射线。方向区间按等立体角划分，主表面相关的反射和后处理仍由原渲染图决定。 [SurfelPlus 项目说明](https://wangruipeng.com/SurfelPlus/)
+
 ## 在 Windows 上运行
 
 从仓库根目录运行以下命令，使用 Visual Studio 2022 和 Vulkan。通过 `git clone --recurse-submodules` 获取仓库可以同时拉取 Falcor 的 Git 子模块。
