@@ -1,0 +1,103 @@
+static const uint kMaxCellReferences = 27 * kSlotsPerBucket;
+
+uint gridIndex(int3 cell)
+{
+    // Leave one border cell on either side of the scene bounds.
+    int3 index = cell + 1;
+    if (gGridCellCount == 0 || any(index < 0) || any(uint3(index) >= gGridDim))
+        return kEmpty;
+    return index.x + gGridDim.x * (index.y + gGridDim.y * index.z);
+}
+
+void accumulateSurfel(
+    uint slot, Surfel surfel, Surface surface, bool showDiscs, inout float3 irradiance,
+    inout float weightSum, inout float3 discColor, inout float closestDisc
+)
+{
+    float distanceSquared = surfelDistanceSquared(surfel, surface);
+    if (distanceSquared >= 1.f)
+        return;
+
+    Irradiance cached = gCache[slot];
+    float confidence = saturate(float(cached.samples) / 16.f);
+    float kernel = 1.f - distanceSquared;
+    float weight = kernel * kernel * confidence;
+    irradiance += weight * cached.value;
+    weightSum += weight;
+
+    if (showDiscs && distanceSquared < closestDisc * closestDisc)
+    {
+        closestDisc = sqrt(distanceSquared);
+        float3 color = lerp(float3(0.95f, 0.27f, 0.06f), float3(0.1f, 0.83f, 0.58f), confidence);
+        float edge = 1.f - smoothstep(0.28f, 0.33f, closestDisc);
+        discColor = lerp(0.03f * surface.albedo, color, edge);
+    }
+}
+
+bool lookupSurfels(Surface surface, bool showDiscs, out float3 irradiance, out float3 discColor)
+{
+    float closestDisc = 0.33f;
+    irradiance = 0.f;
+    discColor = 0.03f * surface.albedo;
+    float weightSum = 0.f;
+    int3 center = cellOf(surface.position);
+    uint cellIndex = gridIndex(center);
+    if (cellIndex != kEmpty)
+    {
+        uint count = gGridCountsIn[cellIndex];
+        uint offset = cellIndex * kMaxCellReferences;
+        for (uint i = 0; i < count; ++i)
+        {
+            uint slot = gGridReferences[offset + i];
+            accumulateSurfel(slot, gSurfels[slot], surface, showDiscs, irradiance, weightSum, discColor, closestDisc);
+        }
+    }
+    else
+    {
+        // Very fine custom grids still support the original sparse cache lookup.
+        for (int z = -1; z <= 1; ++z)
+        for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x)
+        {
+            int3 cell = center + int3(x, y, z);
+            uint offset = bucketOf(cell) * kSlotsPerBucket;
+            for (uint i = 0; i < kSlotsPerBucket; ++i)
+            {
+                uint slot = offset + i;
+                Surfel surfel = gSurfels[slot];
+                if (surfel.occupied != 0 && all(cellOf(surfel.position) == cell))
+                    accumulateSurfel(slot, surfel, surface, showDiscs, irradiance, weightSum, discColor, closestDisc);
+            }
+        }
+    }
+
+    // Keep the fade at the edge of coverage, even when a pixel sees only one surfel.
+    irradiance /= max(weightSum, 0.15f);
+    return weightSum > 0.f;
+}
+
+[numthreads(64, 1, 1)]
+void buildSurfelGrid(uint slot : SV_DispatchThreadID)
+{
+    if (slot >= gBucketCount * kSlotsPerBucket || gSurfels[slot].occupied == 0)
+        return;
+
+    float3 position = (gSurfels[slot].position - gGridOrigin) / gCellSize;
+    int3 center = int3(floor(position));
+    for (int z = -1; z <= 1; ++z)
+    for (int y = -1; y <= 1; ++y)
+    for (int x = -1; x <= 1; ++x)
+    {
+        int3 cell = center + int3(x, y, z);
+        uint cellIndex = gridIndex(cell);
+        float3 offset = position - clamp(position, float3(cell), float3(cell + 1));
+        // Include tangent cells. The exact distance and plane tests run at lookup.
+        if (cellIndex == kEmpty || dot(offset, offset) > 1.f)
+            continue;
+
+        uint index;
+        InterlockedAdd(gGridCounts[cellIndex], 1, index);
+        // A full cell can see at most 27 center cells of four slots each.
+        gGridReferencesOut[cellIndex * kMaxCellReferences + index] = slot;
+    }
+}

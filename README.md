@@ -14,6 +14,14 @@
 - [C++ 和 Slang 实现](Source/RenderPasses/SurfelReSTIRGI) 包含渲染 Pass、缓存更新和蓄水池重采样。
 - [学习版渲染图](scripts/SurfelReSTIRGI_Study.py) 提供 12 个阶段输出，包括面元圆片、初始候选、时间复用、空间复用和最终合成。
 
+## 综合方案
+
+面元仍从可见表面与二次命中未覆盖点生成。面元更新使用余弦加权半球采样，按样本数累积辐照度，再通过上一帧缓存传播多次反弹。查询按几何法线、着色法线、离面厚度和距离筛选，并保留低覆盖时的边缘衰减。
+
+每次缓存更新后，计算 Pass 把面元 ID 写入其影响范围相交的世界空间格。查询按位置直接读取命中格的 ID 列表并计算原有权重。格宽由场景尺度确定，也可通过 `cellSize` 指定。很细的自定义格超过直接索引容量时，使用稀疏哈希查询。
+
+`filterIndirect` 默认开启，可在 Mogwai 中用 **Filter indirect lighting** 切换。滤波只处理最终间接光，按表面实例、法线和离面厚度限制混合，再用中心像素的反照率恢复材质细节。它的输入是原始空间复用结果，历史 reservoir 和面元缓存各自使用滤波前的输入。
+
 ## 在 Windows 上运行
 
 从仓库根目录运行以下命令，使用 Visual Studio 2022 和 Vulkan。通过 `git clone --recurse-submodules` 获取仓库可以同时拉取 Falcor 的 Git 子模块。

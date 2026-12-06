@@ -15,6 +15,8 @@ namespace
 {
 constexpr uint32_t kBucketCount = 8192;
 constexpr uint32_t kCapacity = kBucketCount * 4;
+constexpr uint32_t kGridCellCapacity = 64 * 64 * 64;
+constexpr uint32_t kMaxCellReferences = 27 * 4;
 constexpr uint32_t kRequestCapacity = 8192;
 constexpr uint32_t kTileSize = 8;
 constexpr std::array kOutputs = {
@@ -49,6 +51,7 @@ public:
         mFreezeCache = props.get("freezeCache", false);
         mUseTemporal = props.get("useTemporal", true);
         mUseSpatial = props.get("useSpatial", true);
+        mFilterIndirect = props.get("filterIndirect", true);
         mCollectStats = props.get("collectStats", false);
         mSurfelRayBudget = std::clamp(props.get("surfelRayBudget", 16384u), 1u, kCapacity);
         mCellSize = props.get("cellSize", 0.f);
@@ -68,6 +71,7 @@ public:
         props["freezeCache"] = mFreezeCache;
         props["useTemporal"] = mUseTemporal;
         props["useSpatial"] = mUseSpatial;
+        props["filterIndirect"] = mFilterIndirect;
         props["collectStats"] = mCollectStats;
         props["surfelRayBudget"] = mSurfelRayBudget;
         props["cellSize"] = mCellSize;
@@ -106,6 +110,7 @@ public:
         widget.checkbox("Freeze surfel cache", mFreezeCache);
         mOptionsChanged |= widget.checkbox("Temporal reuse", mUseTemporal);
         mOptionsChanged |= widget.checkbox("Spatial reuse", mUseSpatial);
+        mOptionsChanged |= widget.checkbox("Filter indirect lighting", mFilterIndirect);
         mOptionsChanged |= widget.var("Surfel ray budget", mSurfelRayBudget, 1u, kCapacity);
         if (widget.button("Reset cache and history"))
         {
@@ -120,7 +125,7 @@ public:
                 widget.text(fmt::format("{}: {}", kStats[i], mStats[i]));
             if (mStats[3] != 0)
                 widget.text(fmt::format("Cache hit rate: {:.1f}%", 100.0 * mStats[4] / mStats[3]));
-            widget.text(fmt::format("Internal buffers: {:.1f} MiB", mBufferBytes / (1024.0 * 1024.0)));
+            widget.text(fmt::format("Internal buffers: {:.1f} MiB", getInternalBytes() / (1024.0 * 1024.0)));
         }
     }
 
@@ -198,6 +203,34 @@ public:
         const float sceneDiameter = bounds.valid() ? 2.f * bounds.radius() : 0.f;
         const float3 gridOrigin = bounds.valid() ? bounds.minPoint : float3(0.f);
         const float cellSize = mCellSize > 0.f ? mCellSize : std::max(1e-4f, sceneDiameter / 48.f);
+        uint3 gridDim(0);
+        if (bounds.valid())
+        {
+            const float3 gridExtent = ceil(bounds.extent() / cellSize) + 3.f;
+            if (all(gridExtent <= float3(float(kGridCellCapacity))))
+            {
+                const uint3 extent(gridExtent);
+                if (uint64_t(extent.x) * extent.y * extent.z <= kGridCellCapacity)
+                    gridDim = extent;
+            }
+        }
+        const uint32_t gridCellCount = gridDim.x * gridDim.y * gridDim.z;
+        if (!mpGridCounts || any(mGridDim != gridDim))
+        {
+            mpGridCounts = mpDevice->createTypedBuffer<uint32_t>(std::max(1u, gridCellCount));
+            mpGridReferences = mpDevice->createTypedBuffer<uint32_t>(std::max(1u, gridCellCount * kMaxCellReferences));
+            mGridDim = gridDim;
+            mResetCache = true;
+            mHistoryValid = false;
+        }
+        const bool filterIndirect = mFilterIndirect && (indirect || color);
+        if (filterIndirect && !mpRawIndirect)
+            mpRawIndirect = mpDevice->createTexture2D(
+                dim.x, dim.y, ResourceFormat::RGBA32Float, 1u, 1u, nullptr,
+                ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess
+            );
+        if (!filterIndirect)
+            mpRawIndirect = nullptr;
         const uint2 tileDim((dim.x + kTileSize - 1) / kTileSize, (dim.y + kTileSize - 1) / kTileSize);
         const uint32_t next = mPrevious ^ 1;
         const uint32_t nextCache = mPreviousCache ^ 1;
@@ -238,6 +271,8 @@ public:
             frame["gUseAnalyticLights"] = uint32_t(mpScene->useAnalyticLights());
             frame["gCellSize"] = cellSize;
             frame["gGridOrigin"] = gridOrigin;
+            frame["gGridDim"] = gridDim;
+            frame["gGridCellCount"] = gridCellCount;
             bind(root);
             pass->execute(pContext, threads);
         };
@@ -251,6 +286,12 @@ public:
             root["gViewW"] = renderData.getTexture("viewW");
         };
 
+        const auto bindGrid = [&](const ShaderVar& root)
+        {
+            root["gGridCountsIn"] = mpGridCounts;
+            root["gGridReferences"] = mpGridReferences;
+        };
+
         if (mCollectStats)
             pContext->clearUAV(mpStats->getUAV().get(), uint4(0));
         if (mResetCache)
@@ -261,6 +302,7 @@ public:
                 root["gCacheOut"] = mCache[mPreviousCache];
             });
             pContext->clearUAV(mpRequestCount->getUAV().get(), uint4(0));
+            pContext->clearUAV(mpGridCounts->getUAV().get(), uint4(0));
             mUpdateStart = 0;
             mResetCache = false;
         }
@@ -283,6 +325,7 @@ public:
                 root["gStats"] = mpStats;
                 root["gSurfels"] = mpSurfels;
                 root["gCache"] = mCache[mPreviousCache];
+                bindGrid(root);
                 root["gCacheOut"] = mCache[nextCache];
             });
             // Allocate only after irradiance update has finished reading the old slot identities.
@@ -296,6 +339,17 @@ public:
                 root["gCacheOut"] = mCache[nextCache];
             });
             pContext->clearUAV(mpRequestCount->getUAV().get(), uint4(0));
+
+            if (gridCellCount != 0)
+            {
+                pContext->clearUAV(mpGridCounts->getUAV().get(), uint4(0));
+                dispatch(mpBuildGrid, "Build surfel cell lists", uint3(kCapacity, 1, 1), [&](const ShaderVar& root)
+                {
+                    root["gSurfels"] = mpSurfels;
+                    root["gGridCounts"] = mpGridCounts;
+                    root["gGridReferencesOut"] = mpGridReferences;
+                });
+            }
         }
 
         dispatch(mpCandidates, "Generate GI candidates", uint3(dim, 1), [&](const ShaderVar& root)
@@ -306,6 +360,7 @@ public:
             root["gStats"] = mpStats;
             root["gSurfels"] = mpSurfels;
             root["gCache"] = mCache[publishedCache];
+            bindGrid(root);
             root["gRequestCount"] = mpRequestCount;
             root["gRequestOut"] = mpRequests;
             root["gPrimaryOut"] = mPrimary[next];
@@ -324,6 +379,7 @@ public:
             root["gStats"] = mpStats;
             root["gSurfels"] = mpSurfels;
             root["gCache"] = mCache[publishedCache];
+            bindGrid(root);
             root["gMotion"] = renderData.getTexture("mvec");
             root["gPrimary"] = mPrimary[next];
             root["gPreviousPrimary"] = mPrimary[mPrevious];
@@ -341,13 +397,30 @@ public:
             root["gPrimary"] = mPrimary[next];
             root["gInput"] = mTemporal[next];
             root["gDirectIn"] = direct;
-            root["gIndirect"] = indirect;
-            root["gColor"] = color;
+            root["gIndirect"] = filterIndirect ? mpRawIndirect : indirect;
+            root["gColor"] = filterIndirect ? nullptr : color;
+            if (filterIndirect)
+            {
+                root["PerFrame"]["gWriteIndirect"] = 1u;
+                root["PerFrame"]["gWriteColor"] = 0u;
+            }
             root["gSurfelOnly"] = surfelOnly;
             root["gSurfelDiscs"] = surfelDiscs;
             root["gSurfels"] = mpSurfels;
             root["gCache"] = mCache[publishedCache];
+            bindGrid(root);
         });
+
+        if (filterIndirect)
+            dispatch(mpFilter, "Filter indirect lighting", uint3(dim, 1), [&](const ShaderVar& root)
+            {
+                bindScene(root);
+                root["gPrimary"] = mPrimary[next];
+                root["gRawIndirect"] = mpRawIndirect;
+                root["gDirectIn"] = direct;
+                root["gIndirect"] = indirect;
+                root["gColor"] = color;
+            });
 
         if (mCollectStats)
             pContext->readBuffer(mpStats.get(), mStats.data(), 0, sizeof(mStats));
@@ -369,9 +442,15 @@ private:
         {
             for (size_t i = 0; i < kStats.size(); ++i)
                 result[kStats[i]] = mStats[i];
-            result["Internal buffer bytes"] = mBufferBytes;
+            result["Internal buffer bytes"] = getInternalBytes();
         }
         return result;
+    }
+
+    uint64_t getInternalBytes() const
+    {
+        return mBufferBytes + (mpRawIndirect ? mpRawIndirect->getTextureSizeInBytes() : 0) +
+            (mpGridCounts ? mpGridCounts->getSize() + mpGridReferences->getSize() : 0);
     }
 
     void invalidatePrograms()
@@ -401,9 +480,11 @@ private:
         mpPropose = create("proposeSurfels");
         mpUpdate = create("updateIrradiance");
         mpAllocate = create("allocateSurfels");
+        mpBuildGrid = create("buildSurfelGrid");
         mpCandidates = create("generateCandidates");
         mpTemporal = create("temporalResampling");
         mpShade = create("spatialAndShade");
+        mpFilter = create("filterIndirectLighting");
         mpSurfels = mpDevice->createStructuredBuffer(mpReset->getRootVar()["gSurfelOut"], kCapacity);
         for (auto& cache : mCache)
             cache = mpDevice->createStructuredBuffer(mpReset->getRootVar()["gCacheOut"], kCapacity);
@@ -429,13 +510,16 @@ private:
             mBufferBytes += mTemporal[i]->getSize() + mPrimary[i]->getSize() + mCache[i]->getSize();
         mFrameDim = dim;
         mpDirectScratch = nullptr;
+        mpRawIndirect = nullptr;
         mHistoryValid = false;
     }
 
     ref<Scene> mpScene;
-    ref<Texture> mpDirectScratch;
+    ref<Texture> mpDirectScratch, mpRawIndirect;
     ref<SampleGenerator> mpSampleGenerator;
     ref<ComputePass> mpReset, mpPropose, mpUpdate, mpAllocate, mpCandidates, mpTemporal, mpShade;
+    ref<ComputePass> mpBuildGrid, mpFilter;
+    ref<Buffer> mpGridCounts, mpGridReferences;
     ref<Buffer> mpSurfels, mpRequests, mpRequestCount, mpProposals, mpStats, mpInitial;
     std::array<ref<Buffer>, 2> mCache, mTemporal, mPrimary;
     std::array<uint32_t, kStats.size()> mStats{};
@@ -451,6 +535,8 @@ private:
     bool mFreezeCache = false;
     bool mUseTemporal = true;
     bool mUseSpatial = true;
+    bool mFilterIndirect = true;
+    uint3 mGridDim = {};
     bool mCollectStats = false;
     bool mOptionsChanged = false;
     bool mHistoryValid = false;

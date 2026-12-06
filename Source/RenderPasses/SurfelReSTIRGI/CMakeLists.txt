@@ -4,6 +4,8 @@ target_sources(SurfelReSTIRGI PRIVATE
     SurfelReSTIRGI.cpp
     SurfelReSTIRGI.cs.slang
     Reservoir.slang
+    SurfelLookup.slangh
+    IndirectFilter.slangh
 )
 
 target_copy_shaders(SurfelReSTIRGI RenderPasses/SurfelReSTIRGI)

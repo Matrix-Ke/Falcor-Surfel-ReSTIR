@@ -1,0 +1,43 @@
+[numthreads(8, 8, 1)]
+void filterIndirectLighting(uint2 pixel : SV_DispatchThreadID)
+{
+    if (any(pixel >= gFrameDim))
+        return;
+
+    float3 indirect = gRawIndirect[pixel].xyz;
+    Surface center = gPrimary[pixel.y * gFrameDim.x + pixel.x];
+    if (center.valid != 0)
+    {
+        // Filter diffuse illumination and modulate again at the center to keep material detail.
+        float3 signal = indirect / max(center.albedo, 0.04f);
+        float3 sum = signal * 4.f;
+        float weightSum = 4.f;
+        float pixelScale = max(1e-5f, worldPixelScale(center));
+        for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x)
+        {
+            if (x == 0 && y == 0)
+                continue;
+            int2 samplePixel = int2(pixel) + int2(x, y);
+            if (any(samplePixel < 0) || any(samplePixel >= int2(gFrameDim)))
+                continue;
+
+            Surface sample = gPrimary[samplePixel.y * gFrameDim.x + samplePixel.x];
+            if (!compatible(center, sample, 4.f * pixelScale, 0.75f * pixelScale))
+                continue;
+
+            float3 offset = sample.position - center.position;
+            float planeWeight = saturate(1.f - abs(dot(offset, center.geometricNormal)) / (0.75f * pixelScale));
+            float normalWeight = saturate((dot(center.normal, sample.normal) - 0.9f) * 10.f);
+            float weight = (x == 0 || y == 0 ? 2.f : 1.f) * planeWeight * normalWeight;
+            sum += weight * gRawIndirect[samplePixel].xyz / max(sample.albedo, 0.04f);
+            weightSum += weight;
+        }
+        indirect = lerp(indirect, center.albedo * sum / weightSum, smoothstep(0.02f, 0.04f, center.albedo));
+    }
+
+    if (gWriteIndirect != 0)
+        gIndirect[pixel] = float4(indirect, 1.f);
+    if (gWriteColor != 0)
+        gColor[pixel] = float4(gDirectIn[pixel].xyz + indirect, 1.f);
+}

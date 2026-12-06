@@ -60,12 +60,15 @@ cbuffer PerFrame
     uint gUseAnalyticLights;
     float gCellSize;
     float3 gGridOrigin;
+    uint3 gGridDim;
+    uint gGridCellCount;
 };
 
 Texture2D<PackedHitInfo> gVBuffer;
 Texture2D<float4> gViewW;
 Texture2D<float2> gMotion;
 Texture2D<float4> gDirectIn;
+Texture2D<float4> gRawIndirect;
 RWTexture2D<float4> gDirect;
 RWTexture2D<float4> gIndirect;
 RWTexture2D<float4> gColor;
@@ -88,6 +91,10 @@ RWBuffer<uint> gRequestCount;
 StructuredBuffer<Surface> gRequests;
 RWStructuredBuffer<Surface> gRequestOut;
 RWBuffer<uint> gStats;
+Buffer<uint> gGridCountsIn;
+Buffer<uint> gGridReferences;
+RWBuffer<uint> gGridReferencesOut;
+RWBuffer<uint> gGridCounts;
 
 StructuredBuffer<Surface> gPrimary;
 StructuredBuffer<Surface> gPreviousPrimary;
@@ -196,7 +203,7 @@ uint bucketOf(int3 cell)
     return hash & (gBucketCount - 1);
 }
 
-float surfelDistance(Surfel surfel, Surface surface)
+float surfelDistanceSquared(Surfel surfel, Surface surface)
 {
     float3 offset = surface.position - surfel.position;
     if (dot(surfel.geometricNormal, surface.geometricNormal) < 0.9f ||
@@ -205,55 +212,11 @@ float surfelDistance(Surfel surfel, Surface surface)
         abs(dot(offset, surface.geometricNormal)) > gCellSize * 0.1f)
         return FLT_MAX;
 
-    return length(offset) / gCellSize;
+    float3 normalizedOffset = offset / gCellSize;
+    return dot(normalizedOffset, normalizedOffset);
 }
 
-bool lookupSurfels(Surface surface, bool showDiscs, out float3 irradiance, out float3 discColor)
-{
-    const float discRadius = 0.33f;
-    float closestDisc = discRadius;
-    irradiance = 0.f;
-    discColor = 0.03f * surface.albedo;
-    float weightSum = 0.f;
-    int3 center = cellOf(surface.position);
-    for (int z = -1; z <= 1; ++z)
-    for (int y = -1; y <= 1; ++y)
-    for (int x = -1; x <= 1; ++x)
-    {
-        int3 cell = center + int3(x, y, z);
-        uint offset = bucketOf(cell) * kSlotsPerBucket;
-        for (uint i = 0; i < kSlotsPerBucket; ++i)
-        {
-            uint slot = offset + i;
-            Surfel surfel = gSurfels[slot];
-            if (surfel.occupied == 0 || any(cellOf(surfel.position) != cell))
-                continue;
-
-            float distance = surfelDistance(surfel, surface);
-            if (distance >= 1.f)
-                continue;
-
-            Irradiance cached = gCache[slot];
-            float confidence = saturate(float(cached.samples) / 16.f);
-            float kernel = 1.f - distance * distance;
-            float weight = kernel * kernel * confidence;
-            irradiance += weight * cached.value;
-            weightSum += weight;
-
-            if (showDiscs && distance < closestDisc)
-            {
-                closestDisc = distance;
-                float3 color = lerp(float3(0.95f, 0.27f, 0.06f), float3(0.1f, 0.83f, 0.58f), confidence);
-                float edge = 1.f - smoothstep(discRadius - 0.05f, discRadius, distance);
-                discColor = lerp(0.03f * surface.albedo, color, edge);
-            }
-        }
-    }
-
-    // Keep the fade at the edge of coverage, even when a pixel sees only one surfel.
-    irradiance /= max(weightSum, 0.15f);
-    return weightSum > 0.f;
-}
+#include "SurfelLookup.slangh"
 
 bool lookupCache(Surface surface, out float3 irradiance)
 {
@@ -369,7 +332,7 @@ void allocateSurfels(uint bucket : SV_DispatchThreadID)
             slot = currentSlot;
             oldestAge = kEmpty;
         }
-        else if (all(cellOf(current.position) == cell) && surfelDistance(current, surface) < 0.5f)
+        else if (all(cellOf(current.position) == cell) && surfelDistanceSquared(current, surface) < 0.25f)
         {
             current.lastRequested = gFrame;
             gSurfelOut[currentSlot] = current;
@@ -604,3 +567,5 @@ void spatialAndShade(uint2 pixel : SV_DispatchThreadID)
     if (gWriteColor != 0)
         gColor[pixel] = float4(gDirectIn[pixel].xyz + indirect, 1.f);
 }
+
+#include "IndirectFilter.slangh"
