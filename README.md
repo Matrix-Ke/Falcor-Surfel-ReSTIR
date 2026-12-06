@@ -20,6 +20,8 @@
 
 本实现使用 Falcor 的内联光线查询和 150,000 个面元槽。格宽默认按场景尺度计算，可用 `cellSize` 覆盖。`surfelRayBudget` 默认最多发射 16,384 条起始面元射线，统计中的 `Surfel update rays` 还包含其后续反弹射线。方向区间按等立体角划分，主表面相关的反射和后处理仍由原渲染图决定。 [SurfelPlus 项目说明](https://wangruipeng.com/SurfelPlus/)
 
+[实验截图与性能数据](docs/benchmarks/README.md)
+
 ## 在 Windows 上运行
 
 从仓库根目录运行以下命令，使用 Visual Studio 2022 和 Vulkan。通过 `git clone --recurse-submodules` 获取仓库可以同时拉取 Falcor 的 Git 子模块。
