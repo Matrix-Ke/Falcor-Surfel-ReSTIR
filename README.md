@@ -20,6 +20,8 @@
 
 网格核心格宽由场景尺度确定，或用 \`cellSize\` 指定。面元半径等于这个固定格宽。面元池容量为 100,000，单个面元最多请求 32 条余弦半球射线。高阶反弹通过查询上一帧缓存传播。当前对照使用相同的 ReSTIR 一次反弹候选和时空重采样。
 
+[实验截图与性能数据](docs/benchmarks/README.md)
+
 ## 在 Windows 上运行
 
 从仓库根目录运行以下命令，使用 Visual Studio 2022 和 Vulkan。通过 `git clone --recurse-submodules` 获取仓库可以同时拉取 Falcor 的 Git 子模块。
