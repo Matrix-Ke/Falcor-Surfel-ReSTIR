@@ -1,0 +1,94 @@
+struct CellRange
+{
+    uint offset;
+    uint count;
+};
+
+StructuredBuffer<CellRange> gCellRanges;
+RWStructuredBuffer<CellRange> gCellRangesOut;
+StructuredBuffer<CellEntry> gCellEntries;
+RWStructuredBuffer<CellEntry> gCellEntriesOut;
+RWBuffer<uint> gCellCounts;
+RWBuffer<uint> gCounters;
+RWBuffer<uint> gFreeSlots;
+RWBuffer<uint> gActiveSlots;
+RWBuffer<uint> gActivity;
+RWBuffer<uint> gProposals;
+StructuredBuffer<float2> gDirections;
+RWStructuredBuffer<float2> gDirectionsOut;
+
+int3 cellOf(float3 position)
+{
+    return int3(floor((position - gGridOrigin) / gCellSize));
+}
+
+uint hashCell(int3 key)
+{
+    uint3 bits = asuint(key);
+    return ((bits.x * 73856093u) ^ (bits.y * 19349663u) ^ (bits.z * 83492791u)) & (kGridCellCount - 1);
+}
+
+uint lookupCell(float3 position, out int3 key)
+{
+    key = cellOf(position);
+    return hashCell(key);
+}
+
+void addReference(uint cell, CellEntry entry, bool scatter)
+{
+    uint index;
+    InterlockedAdd(gCellCounts[cell], 1, index);
+    if (scatter)
+    {
+        CellRange range = gCellRanges[cell];
+        if (index < range.count)
+            gCellEntriesOut[range.offset + index] = entry;
+    }
+}
+
+void binSurfel(Surfel surfel, uint slot, bool scatter)
+{
+    int3 center = cellOf(surfel.position);
+    float3 p = (surfel.position - gGridOrigin) / gCellSize;
+    for (int z = -1; z <= 1; ++z)
+    for (int y = -1; y <= 1; ++y)
+    for (int x = -1; x <= 1; ++x)
+    {
+        int3 cell = center + int3(x, y, z);
+        float3 offset = p - clamp(p, float3(cell), float3(cell + 1));
+        if (dot(offset, offset) < 1.f)
+            addReference(hashCell(cell), uint4(asuint(cell), slot), scatter);
+    }
+}
+
+uint entrySlot(CellEntry entry, int3 key) { return all(entry.xyz == asuint(key)) ? entry.w : kEmpty; }
+
+[numthreads(64, 1, 1)]
+void countGrid(uint slot : SV_DispatchThreadID)
+{
+    if (slot < kSurfelCapacity && gSurfels[slot].radius > 0.f)
+        binSurfel(gSurfels[slot], slot, false);
+}
+
+[numthreads(64, 1, 1)]
+void allocateGrid(uint cell : SV_DispatchThreadID)
+{
+    if (cell >= kGridCellCount)
+        return;
+    CellRange range = {};
+    uint count = gCellCounts[cell];
+    if (count > 0)
+    {
+        InterlockedAdd(gCounters[2], count, range.offset);
+        const uint capacity = kSurfelCapacity * kReferencesPerSurfel;
+        range.count = range.offset < capacity ? min(count, capacity - range.offset) : 0;
+    }
+    gCellRangesOut[cell] = range;
+}
+
+[numthreads(64, 1, 1)]
+void scatterGrid(uint slot : SV_DispatchThreadID)
+{
+    if (slot < kSurfelCapacity && gSurfels[slot].radius > 0.f)
+        binSurfel(gSurfels[slot], slot, true);
+}
