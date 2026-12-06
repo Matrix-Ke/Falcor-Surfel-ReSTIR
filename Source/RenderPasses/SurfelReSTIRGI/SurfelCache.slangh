@@ -43,8 +43,7 @@ bool lookupSurfels(Surface surface, bool showDiscs, out float3 irradiance, out f
 {
     irradiance = 0.f;
     discColor = 0.03f * surface.albedo;
-    int3 key;
-    uint cell = lookupCell(surface.position, key);
+    uint cell = lookupCell(surface.position);
     if (cell == kEmpty)
         return false;
 
@@ -53,9 +52,7 @@ bool lookupSurfels(Surface surface, bool showDiscs, out float3 irradiance, out f
     CellRange range = gCellRanges[cell];
     for (uint i = 0; i < range.count; ++i)
     {
-        uint slot = entrySlot(gCellEntries[range.offset + i], key);
-        if (slot == kEmpty)
-            continue;
+        uint slot = gCellEntries[range.offset + i];
         Surfel surfel = gSurfels[slot];
         float distance;
         float weight = geometryWeight(surfel, surface, distance);
@@ -169,16 +166,13 @@ void findCoverage(uint2 lane : SV_GroupThreadID, uint2 group : SV_GroupID)
         Surface surface = loadPrimary(pixel);
         if (surface.valid != 0)
         {
-            int3 key;
-            uint cell = lookupCell(surface.position, key);
+            uint cell = lookupCell(surface.position);
             if (cell != kEmpty)
             {
                 CellRange range = gCellRanges[cell];
                 for (uint i = 0; i < range.count; ++i)
                 {
-                    uint slot = entrySlot(gCellEntries[range.offset + i], key);
-                    if (slot == kEmpty)
-                        continue;
+                    uint slot = gCellEntries[range.offset + i];
                     float distance;
                     float weight = geometryWeight(gSurfels[slot], surface, distance);
                     coverage += weight;

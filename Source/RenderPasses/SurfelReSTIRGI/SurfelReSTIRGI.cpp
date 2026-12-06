@@ -14,8 +14,10 @@ using namespace Falcor;
 namespace
 {
 constexpr uint32_t kCapacity = 100000;
-constexpr uint32_t kGridCellCount = 128 * 64 * 128;
-constexpr uint32_t kReferencesPerSurfel = 27;
+constexpr uint32_t kGridWidth = 64;
+constexpr uint32_t kGridLayers = 16;
+constexpr uint32_t kGridCellCount = kGridWidth * kGridWidth * (kGridWidth + 6 * kGridLayers);
+constexpr uint32_t kReferencesPerSurfel = 256;
 constexpr uint32_t kDirectionCount = 16;
 constexpr uint32_t kMaxRayBudget = 500000;
 constexpr uint32_t kCoverageTile = 16;
@@ -213,8 +215,10 @@ public:
             const auto& bounds = mpScene->getSceneBounds();
             const float sceneDiameter = bounds.valid() ? 2.f * bounds.radius() : 0.f;
             mCacheCellSize = mCellSize > 0.f ? mCellSize : std::max(1e-4f, sceneDiameter / 48.f);
-            mGridOrigin = bounds.valid() ? bounds.minPoint : float3(0.f);
         }
+        // Sampling a frozen cache also requires its last published grid origin.
+        if (mResetCache || updateCache)
+            mGridOrigin = cameraPosition;
 
         const auto dispatch = [&](const ref<ComputePass>& pass, const char* name, uint3 threads, auto bind)
         {

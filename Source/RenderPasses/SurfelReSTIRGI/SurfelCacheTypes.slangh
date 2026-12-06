@@ -1,9 +1,12 @@
 static const uint kSurfelCapacity = 100000;
-static const uint kGridCellCount = 128 * 64 * 128;
-static const uint kReferencesPerSurfel = 27;
+static const uint kGridWidth = 64;
+static const uint kGridLayers = 16;
+static const uint kGridCellCount = kGridWidth * kGridWidth * (kGridWidth + 6 * kGridLayers);
+// A radius of one central cell covers at most 27 central cells plus
+// three outer faces with up to three layers of 5 x 5 cells each.
+static const uint kReferencesPerSurfel = 256;
 static const uint kDirectionSide = 4;
 static const float kTargetCoverage = 0.5f;
-typedef uint4 CellEntry;
 static const uint kDirectionCount = kDirectionSide * kDirectionSide;
 static const uint kEmpty = 0xffffffffu;
 
