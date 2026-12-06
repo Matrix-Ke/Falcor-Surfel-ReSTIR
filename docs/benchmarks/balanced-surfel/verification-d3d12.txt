@@ -1,0 +1,2 @@
+active={'Candidate rays': 65535, 'Reconnection rays': 253158, 'Surfel update rays': 6487, 'Cache queries': 120969, 'Cache hits': 120965, 'Direct shadow rays': 101024, 'Occluded reconnections': 553, 'Rejected reprojections': 0, 'Internal buffer bytes': 43298912}
+frozen={'Candidate rays': 65535, 'Reconnection rays': 253287, 'Surfel update rays': 0, 'Cache queries': 115491, 'Cache hits': 115487, 'Direct shadow rays': 96411, 'Occluded reconnections': 581, 'Rejected reprojections': 0, 'Internal buffer bytes': 43298912}
