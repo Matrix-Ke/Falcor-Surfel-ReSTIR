@@ -22,6 +22,8 @@
 
 `filterIndirect` 默认开启，可在 Mogwai 中用 **Filter indirect lighting** 切换。滤波只处理最终间接光，按表面实例、法线和离面厚度限制混合，再用中心像素的反照率恢复材质细节。它的输入是原始空间复用结果，历史 reservoir 和面元缓存各自使用滤波前的输入。 [反弹分工与滤波说明](docs/restir-gi-surfel-notes.md#综合分支的反弹分工与滤波)
 
+[实验截图与性能数据](docs/benchmarks/README.md)
+
 ## 在 Windows 上运行
 
 从仓库根目录运行以下命令，使用 Visual Studio 2022 和 Vulkan。通过 `git clone --recurse-submodules` 获取仓库可以同时拉取 Falcor 的 Git 子模块。
