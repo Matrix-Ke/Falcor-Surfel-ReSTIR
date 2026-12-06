@@ -116,3 +116,7 @@ The BibTeX entry is
    note =        {\url{https://github.com/NVIDIAGameWorks/Falcor}}
 }
 ```
+
+## Surfel GI 实验记录
+
+[路径追踪基线截图与后端性能数据](docs/benchmarks/README.md)
